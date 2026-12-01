@@ -254,13 +254,15 @@ class Fairino(PositionManipulator):
 
         speed_percentage = self._speed_to_percentage(speed, min(self.manipulator_specs.max_joint_speeds))
         target_deg = np.degrees(np.asarray(joint_configuration, dtype=float))
+        tool_id, user_id = self._get_active_tool_and_user_ids()
+        desc_pos = self._compute_desc_pos_for_joint_target(target_deg)
 
         try:
             error_code = self.robot.MoveJ(
                 target_deg.tolist(),
-                self._active_tool_id,
-                0,
-                desc_pos=[0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                tool_id,
+                user_id,
+                desc_pos=desc_pos,
                 vel=speed_percentage,
                 acc=0.0,
                 ovl=100.0,
@@ -293,12 +295,20 @@ class Fairino(PositionManipulator):
 
         speed_percentage = self._speed_to_percentage(speed, self.manipulator_specs.max_linear_speed)
         fairino_pose = self._convert_homogeneous_pose_to_fairino_pose(tcp_pose)
+        tool_id, user_id = self._get_active_tool_and_user_ids()
+
+        # MoveL's joint_pos must be the joint solution of the *target* pose (the controller rejects
+        # inconsistent joint/Cartesian targets). Solve IK near the current configuration; if that
+        # fails, pass zeros so the SDK runs its own IK.
+        target_joints = self.inverse_kinematics(tcp_pose)
+        target_joints_deg = [0.0] * 6 if target_joints is None else np.degrees(target_joints).tolist()
 
         try:
             error_code = self.robot.MoveL(
                 fairino_pose.tolist(),
-                self._active_tool_id,
-                0,
+                tool_id,
+                user_id,
+                joint_pos=target_joints_deg,
                 vel=speed_percentage,
                 acc=0.0,
                 ovl=100.0,
@@ -333,12 +343,13 @@ class Fairino(PositionManipulator):
 
         speed_percentage = self._speed_to_percentage(speed, min(self.manipulator_specs.max_joint_speeds))
         fairino_pose = self._convert_homogeneous_pose_to_fairino_pose(tcp_pose)
+        tool_id, user_id = self._get_active_tool_and_user_ids()
 
         try:
             error_code = self.robot.MoveCart(
                 fairino_pose.tolist(),
-                self._active_tool_id,
-                0,
+                tool_id,
+                user_id,
                 vel=speed_percentage,
                 acc=0.0,
                 ovl=100.0,
@@ -619,6 +630,75 @@ class Fairino(PositionManipulator):
         except Exception as exception:
             logger.warning(f"Failed to check motion status: {exception}")
             return False
+
+    def _get_active_tool_and_user_ids(self) -> tuple[int, int]:
+        """Resolve tool/user IDs from realtime state, falling back to defaults.
+
+        Some controllers reject MoveJ when command packets use tool/user IDs that do not
+        match the currently active runtime context.
+        """
+        tool_id = int(self._active_tool_id)
+        user_id = 0
+
+        get_state = getattr(self.robot, "GetRobotRealTimeState", None)
+        if not callable(get_state):
+            return tool_id, user_id
+
+        try:
+            response = get_state()
+            if not (isinstance(response, (tuple, list)) and len(response) == 2):
+                return tool_id, user_id
+
+            error_code, state = response
+            if error_code != 0:
+                return tool_id, user_id
+
+            state_tool = getattr(state, "tool", tool_id)
+            state_user = getattr(state, "user", user_id)
+            return int(state_tool), int(state_user)
+        except Exception as exception:
+            logger.debug(f"Could not read Fairino realtime tool/user state, using defaults: {exception}")
+            return tool_id, user_id
+
+    def _compute_desc_pos_for_joint_target(self, target_deg: np.ndarray) -> list[float]:
+        """Compute a MoveJ command point consistent with the target joint configuration.
+
+        The Fairino controller can reject MoveJ commands when joint target and Cartesian
+        command point are inconsistent. We therefore compute the command point with forward
+        kinematics of the same target joints.
+        """
+        try:
+            response = self.robot.GetForwardKin(target_deg.tolist())
+            if not (isinstance(response, (tuple, list)) and len(response) >= 2):
+                raise RuntimeError(f"GetForwardKin returned unexpected response: {response!r}")
+
+            error_code = int(response[0])
+            if error_code != 0:
+                raise RuntimeError(f"GetForwardKin returned error code {error_code}")
+
+            # SDK variants:
+            # - (0, x, y, z, rx, ry, rz)
+            # - (0, [x, y, z, rx, ry, rz])
+            if len(response) >= 7:
+                return [
+                    float(response[1]),
+                    float(response[2]),
+                    float(response[3]),
+                    float(response[4]),
+                    float(response[5]),
+                    float(response[6]),
+                ]
+
+            pose = response[1]
+            if isinstance(pose, (list, tuple, np.ndarray)) and len(pose) == 6:
+                return [float(pose[0]), float(pose[1]), float(pose[2]), float(pose[3]), float(pose[4]), float(pose[5])]
+
+            raise RuntimeError(f"GetForwardKin pose payload had unexpected format: {pose!r}")
+        except Exception as exception:
+            logger.warning(
+                f"Could not compute forward-kinematics command point for MoveJ, " f"falling back to zeros: {exception}"
+            )
+            return [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
     @staticmethod
     def _speed_to_percentage(speed: float, maximum_speed: float) -> int:

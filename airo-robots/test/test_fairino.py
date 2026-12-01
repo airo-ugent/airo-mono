@@ -21,7 +21,13 @@ class FakeFairinoRPC:
         self.calls: List[Tuple[Any, ...]] = []
         self.closed = False
         self.tool_id = 0
+        self.user_id = 0
         self.in_freedrive = False
+
+    class _RealtimeState:
+        def __init__(self, tool: int, user: int) -> None:
+            self.tool = tool
+            self.user = user
 
     def GetSDKVersion(self) -> Tuple[int, str]:
         """Return SDK version."""
@@ -56,7 +62,8 @@ class FakeFairinoRPC:
         self, joint_pos: List[float], tool: int, user: int, vel: float = 20.0, blendT: float = -1.0, **_: Any
     ) -> int:
         """Move to joint position."""
-        self.calls.append(("MoveJ", joint_pos, tool, user, vel, blendT))
+        desc_pos = _.get("desc_pos") if _ else None
+        self.calls.append(("MoveJ", joint_pos, tool, user, vel, blendT, desc_pos))
         self.q_measured = np.radians(np.asarray(joint_pos, dtype=float))
         self.motion_done = True
         return 0
@@ -113,6 +120,11 @@ class FakeFairinoRPC:
         self.calls.append(("GetForwardKin", joint_pos))
         # Simple identity FK for testing
         return (0, self.tcp_pose.tolist())
+
+    def GetRobotRealTimeState(self) -> Tuple[int, Any]:
+        """Return realtime state containing active tool and user IDs."""
+        self.calls.append(("GetRobotRealTimeState",))
+        return (0, self._RealtimeState(self.tool_id, self.user_id))
 
     def GetInverseKinRef(self, ik_type: int, pose: List[float], joint_ref: List[float]) -> Tuple[int, List[float]]:
         """Compute inverse kinematics."""
@@ -226,7 +238,10 @@ def test_move_to_joint_configuration(robot: fairino.Fairino, robot_rpc: FakeFair
     assert len(moves) == 1
     move_call = moves[0]
     assert np.allclose(move_call[1], np.degrees(target))  # API receives degrees
+    assert move_call[2] == robot_rpc.tool_id
+    assert move_call[3] == robot_rpc.user_id
     assert move_call[4] == 16  # velocity 0.5 rad/s -> ceil(100 * 0.5 / pi) = 16%
+    assert np.allclose(move_call[6], robot_rpc.tcp_pose.tolist())
 
     # Check motion completion
     assert action.wait()
