@@ -7,6 +7,10 @@ This project uses a [CalVer](https://calver.org/) versioning scheme with monthly
 
 ## Unreleased
 
+## 2026.12.0
+
+Released: 2026-12-01
+
 ### Fixed
 - `airo-robots`: `Fairino` motion commands could be rejected by the controller because they were sent with inconsistent targets. `move_to_joint_configuration` sent an all-zero Cartesian command point and `move_linear_to_tcp_pose` sent no joint solution. Both are now computed from the target with the controller's forward/inverse kinematics.
 - `airo-robots`: `Fairino` motion commands now use the tool and user frame IDs that are active on the controller, instead of always using user frame 0.
