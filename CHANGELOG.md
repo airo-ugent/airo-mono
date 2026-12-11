@@ -18,6 +18,9 @@ This project uses a [CalVer](https://calver.org/) versioning scheme with monthly
 - `airo-camera-toolkit`: multiprocess frame publishing now validates each field's dtype and shape against the frame buffer template, and deserialization rejects payloads of unexpected length, instead of silently producing corrupted frames.
 - `airo-camera-toolkit`: multiprocess camera receivers gained a `stop()` method (and context manager support) to release their Zenoh session and subscribers.
 
+### Fixed
+- `airo-camera-toolkit`: importing `Zed` no longer fails with ZED SDK 5, where `sl.SPATIAL_MAPPING_RESOLUTION` and `sl.SPATIAL_MAPPING_RANGE` are named `sl.MAPPING_RESOLUTION` and `sl.MAPPING_RANGE`.
+
 ## 2026.12.0
 
 Released: 2026-12-01
