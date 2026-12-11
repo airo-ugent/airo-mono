@@ -3,13 +3,14 @@
 Publishing such data separately lets receivers that do not need it skip receiving it. Each kind of
 side stream has a publisher half, registered with a :class:`BaseCameraPublisher`, and a receiver
 half, registered with a :class:`BaseCameraReceiver`. Both use the key expression
-``<namespace><key_suffix>``.
+``<namespace>/<name>``, see :mod:`key_exprs`.
 """
 
 from abc import ABC, abstractmethod
 from typing import Any, Callable, ClassVar, Generic
 
 from airo_camera_toolkit.cameras.multiprocess.frame_data import Frame, FrameLayout
+from airo_camera_toolkit.cameras.multiprocess.key_exprs import side_stream_key
 from airo_camera_toolkit.cameras.multiprocess.zenoh_reader import ZenohReader
 from airo_typing import CameraResolutionType
 
@@ -17,12 +18,13 @@ from airo_typing import CameraResolutionType
 class SideStream:
     """What both halves of a side stream share: the key expression it is published on."""
 
-    key_suffix: ClassVar[str]
+    # The last part of the key expression, e.g. "pointcloud".
+    name: ClassVar[str]
 
     @classmethod
     def key_expr(cls, namespace: str) -> str:
         """The key expression of this stream for the camera published on *namespace*."""
-        return f"{namespace}{cls.key_suffix}"
+        return side_stream_key(namespace, cls.name)
 
 
 class PublisherSideStream(SideStream, ABC, Generic[Frame]):
@@ -42,12 +44,15 @@ class PublisherSideStream(SideStream, ABC, Generic[Frame]):
 
 
 class ReceiverSideStream(SideStream, ABC, Generic[Frame]):
-    """The receiver half of a side stream."""
+    """The receiver half of a side stream.
 
-    # Set by the receiver, which owns the reader, after it declared it.
-    reader: ZenohReader[Frame]
-    # The message read by the last call to sync().
-    last: Frame
+    A stream holds no state of its own: the receiver owns the reader of the stream and keeps the message that
+    :meth:`sync` returned, so a stream object can be used by any receiver.
+    """
+
+    # Whether sync() picks the message that belongs to the frame, which may move the frame on. A receiver
+    # accepts at most one such stream, because moving the frame on would undo the match of another one.
+    matches_frames: ClassVar[bool] = False
 
     @abstractmethod
     def layout(self, resolution: CameraResolutionType) -> FrameLayout[Frame]:
@@ -55,14 +60,16 @@ class ReceiverSideStream(SideStream, ABC, Generic[Frame]):
 
     def sync(
         self,
+        reader: ZenohReader[Frame],
         frame_reader: ZenohReader[Any],
         frame: Any,
         frame_count: int,
         wait: Callable[[ZenohReader[Any], int], None],
-    ) -> tuple[Any, int]:
+    ) -> tuple[Any, int, Frame]:
         """Read this stream's latest message after the receiver has read *frame*.
 
         Args:
+            reader: Reader of this stream's messages.
             frame_reader: Reader of the frames.
             frame: The frame read last from *frame_reader*.
             frame_count: The message count of *frame*.
@@ -70,8 +77,8 @@ class ReceiverSideStream(SideStream, ABC, Generic[Frame]):
                 count *after*, raising a ``TimeoutError`` if it does not arrive in time.
 
         Returns:
-            The ``(frame, frame_count)`` the receiver continues with, which a stream may move on to a
-            newer frame to match its own message to it.
+            The ``(frame, frame_count, message)`` the receiver continues with. A stream with
+            ``matches_frames`` may move on to a newer frame to match its message to it.
         """
-        self.last, _ = self.reader.read()
-        return frame, frame_count
+        message, _ = reader.read()
+        return frame, frame_count, message

@@ -1,6 +1,8 @@
 """Helpers shared by the ``__main__`` demos of the multiprocess cameras."""
 
+import multiprocessing
 import time
+from typing import Any
 
 from loguru import logger
 
@@ -23,3 +25,10 @@ class FpsLogger:
             else:
                 logger.debug(message)
         self._previous = now
+
+
+def shut_down_demo(receiver: Any, publisher: multiprocessing.Process) -> None:
+    """Stop a demo's receiver, then its publisher, and wait for the publisher process to end."""
+    receiver.stop()
+    publisher.stop()  # type: ignore[attr-defined]
+    publisher.join()

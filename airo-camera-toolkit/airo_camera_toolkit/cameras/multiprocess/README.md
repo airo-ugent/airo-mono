@@ -24,13 +24,27 @@ Two classes are at the core of our solution:
 Note that the publisher is a subclass of `multiprocessing.Process`, this way it can publish uninterrupted.
 The receiver is subclass of `RGBCamera` which ensures that it follows the interface of a regular airo-camera-toolkit camera.
 
+## Key expressions
+
+Everything a publisher sends lives below its namespace, so `<namespace>/**` selects one camera:
+
+| Key expression | Content |
+|----------------|---------|
+| `<namespace>/frame` | the frames |
+| `<namespace>/metadata` | answered to queries with the resolution, fps and frame layouts |
+| `<namespace>/alive` | a liveliness token, present while the publisher runs |
+| `<namespace>/pointcloud`, `<namespace>/spatial_map` | optional side streams |
+
+A namespace may not be empty, start or end with `/`, or contain Zenoh wildcard characters (`*`, `$`, `?`, `#`).
+Use a different namespace for each camera: a publisher logs a warning when it finds another one alive on its namespace, because the receivers would get the frames of both.
+
 ## Matching the publisher's options
 
-Alongside its frames, a publisher announces its resolution, fps and the layout of every frame it publishes on `<namespace>_metadata`.
+A publisher answers queries on `<namespace>/metadata` with its resolution, fps and the layout of every frame it publishes, so receivers can start before or after it.
 A receiver created with options its publisher does not support (e.g. `enable_pointcloud` for a publisher without point clouds, or `enable_spatial_mapping` for a Zed publisher without spatial mapping) raises a `ValueError` when it is constructed.
 A Zed publisher without positional tracking publishes NaNs as the camera pose, and `retrieve_camera_pose()` raises a `RuntimeError` for them.
 
-Point clouds are published on their own key expression, `<namespace>_pointcloud`, so a receiver created with `enable_pointcloud=False` does not receive them at all, even when the publisher publishes them.
+Point clouds are published on their own key expression, `<namespace>/pointcloud`, so a receiver created with `enable_pointcloud=False` does not receive them at all, even when the publisher publishes them.
 Receivers that do want them get, with every frame, the point cloud with the same `frame_id`.
 
 ## Read-only frames
@@ -51,7 +65,7 @@ except TimeoutError:
     receiver.grab_images()
 ```
 
-`reconnect()` closes the Zenoh session and opens a new one, so it re-runs peer discovery and drops the shared memory mappings of the previous publisher.
+`reconnect()` stops the receiver and connects it again. If no other receiver in the process uses the Zenoh session, the session is closed and opened anew, which re-runs peer discovery and drops the shared memory mappings of the previous publisher.
 It also re-reads the resolution and fps, which matters because the frame buffer layout is derived from the resolution: frames from a publisher that came back at a different resolution do not match the old layout and are rejected.
 Arrays retrieved before the call keep pointing at their own payload and stay valid.
 
@@ -60,7 +74,7 @@ A receiver that is only stopped (not reconnected) raises `RuntimeError` from `gr
 ## Networking
 
 Publishers and receivers communicate over Zenoh, which is configured to stay on the local host: peers are scouted over loopback only and sessions listen on loopback only.
-This keeps the shared memory transport effective and prevents two machines on the same network that happen to use the same `shared_memory_namespace` from connecting to each other -- a receiver would otherwise silently consume another machine's frames over the network.
+This keeps the shared memory transport effective and prevents two machines on the same network that happen to use the same `namespace` from connecting to each other -- a receiver would otherwise silently consume another machine's frames over the network.
 
 To publish on one machine and receive on another, run a [Zenoh router](https://zenoh.io/docs/getting-started/deployment/) (`zenohd`) and point both sides at it with the same `ZenohOptions`:
 
@@ -74,7 +88,7 @@ receiver = MultiprocessRGBReceiver("camera", zenoh_options=options)
 
 Multicast scouting is then disabled and peers discover each other through the router (gossip scouting) instead.
 Note that frames to a peer on another host travel over the network (~1.2 GB/s for FullHD RGBD at 60 FPS), so shared memory only helps same-host peers.
-Sessions still run in Zenoh's `peer` mode, so peers that turn out to be on the same host should link directly and keep using shared memory between them.
+Sessions still run in Zenoh's `peer` mode, so peers that turn out to be on the same host are meant to link directly and keep using shared memory between them. This is not covered by the tests.
 
 ## Shared memory and `ulimit -l`
 
@@ -82,7 +96,8 @@ Zenoh's SHM transport is **opt-in** (`ZenohOptions.shm` is `False` by default) b
 `mlock()` is capped by the process's `RLIMIT_MEMLOCK` (`ulimit -l`), which defaults to as little as 8 MB on many systems -- far less than even a single FullHD RGB frame pool needs.
 This is unrelated to `/dev/shm` capacity: plain `mmap()`-based shared memory (e.g. `multiprocessing.shared_memory`) is never locked and is not subject to this limit.
 
-Without SHM, frames are still published correctly, just as plain copied `bytes` buffers instead of zero-copy SHM references -- a bit more latency, but no special privileges required.
+Without SHM, frames are still published correctly, just as plain copied `bytes` buffers instead of SHM references -- a bit more latency, but no special privileges required.
+With SHM, a receiver still copies each frame once when it reads it, because the Python bindings of Zenoh do not expose the buffer of a received SHM frame; SHM only saves the transport of the frame between the processes.
 
 To opt in to SHM for lower latency, first raise the limit once via `/etc/security/limits.d/` (requires logging back in):
 
@@ -101,7 +116,14 @@ receiver = MultiprocessRGBReceiver("camera", zenoh_options=options)
 
 If the pool still can't be allocated (e.g. the limit wasn't actually raised), `ZenohWriter` raises a `RuntimeError` explaining the likely `ulimit -l` cause rather than the raw `OS error 12`.
 
-If `shm` is `False`, every publisher (a subclass of `BaseCameraPublisher`) publishes plain (copied) byte buffers instead of allocating from an SHM pool, at the cost of the single-copy latency benefit described above -- frames are otherwise unaffected.
+Frames are published with `CongestionControl.DROP`, so a slow receiver never blocks the publisher.
+With SHM, a frame is dropped, and a warning is logged, when all buffers of the pool are still in use by receivers.
+Without SHM, dropped frames are not logged; a receiver whose frames stop completely raises a `TimeoutError`.
+
+## Start methods
+
+A publisher is a `multiprocessing.Process`.
+Start it with the `spawn` start method (`multiprocessing.set_start_method("spawn")`) when the parent process already uses Zenoh, CUDA or a ZED camera, because none of these survives a `fork`, the default start method on Linux for Python versions before 3.14.
 
 ## Usage
 See the  main function in [multiprocess_rgb_camera.py](./multiprocess_rgb_camera.py) for a simple example of how to use these classes with a ZED camera.
@@ -111,7 +133,8 @@ The main difference with the regular workflow is that instead of instantiating a
 
 ## Stopping receivers
 
-Every receiver owns a Zenoh session, so call `receiver.stop()` when you are done with it, or use it as a context manager:
+The receivers of a process share one Zenoh session, which closes with the last of them.
+Call `receiver.stop()` when you are done with a receiver, or use it as a context manager:
 
 ```python
 with MultiprocessRGBReceiver("camera") as receiver:
@@ -119,8 +142,8 @@ with MultiprocessRGBReceiver("camera") as receiver:
     image = receiver.retrieve_rgb_image()
 ```
 
-`stop()` undeclares the subscribers and closes the session; it is safe to call more than once.
-Not stopping a receiver is not fatal in a short script, since its subscribers are also cleaned up at interpreter exit, but long-running programs that create and discard receivers should stop them explicitly.
+`stop()` undeclares the subscribers and gives back the session; it is safe to call more than once.
+Always stop a receiver: the threads of a Zenoh subscriber are not daemon threads, and Python waits for them before it exits, so a script that forgets `stop()` does not end.
 A stopped receiver raises `RuntimeError` from `grab_images()` until you call `reconnect()`.
 Publishers are stopped with `publisher.stop()`.
 
@@ -128,7 +151,7 @@ Publishers are stopped with `publisher.stop()`.
 Logging and recording images and videos is computationally expensive.
 This can interfere with robot controllers.
 For this reason we provide two additional classes that can be used to log and record images and videos in parallel and in separate processes.
-All they need to start working is the `namespace` of the camera publisher they should log or record.
+All they need to start working is the `namespace` of the camera publisher they should log or record, and the same `zenoh_options` as the publisher if it does not use the defaults.
 
 ### Rerun Loggers
 The `MultiprocessRGBRerunLogger` logs RGB images to Rerun from its own process.

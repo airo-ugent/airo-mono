@@ -6,22 +6,35 @@ from multiprocessing.context import SpawnProcess
 
 import cv2
 from airo_camera_toolkit.cameras.multiprocess.multiprocess_rgb_camera import MultiprocessRGBReceiver
+from airo_camera_toolkit.cameras.multiprocess.zenoh_session import ZenohOptions
 from airo_camera_toolkit.image_transforms.image_transform import ImageTransform
 from loguru import logger
 
 
 class MultiprocessVideoRecorder(SpawnProcess):
+    """Records the frames of a :class:`MultiprocessRGBPublisher` to a video file, from its own process.
+
+    Args:
+        namespace: Name of the camera, the ``namespace`` of its publisher.
+        video_path: Where to save the video. By default, a time-stamped file in ``output/``.
+        image_transform: Transform to apply to every image before it is recorded.
+        fill_missing_frames: Whether to repeat the previous image for every frame that was missed.
+        zenoh_options: How to connect to the publisher, which must use the same options.
+    """
+
     def __init__(
         self,
-        shared_memory_namespace: str,
+        namespace: str,
         video_path: str | None = None,
         image_transform: ImageTransform | None = None,
         fill_missing_frames: bool = True,
+        zenoh_options: ZenohOptions = ZenohOptions(),
     ):
         super().__init__(daemon=True)
 
-        self._shared_memory_namespace = shared_memory_namespace
+        self._namespace = namespace
         self._image_transform = image_transform
+        self._zenoh_options = zenoh_options
         self.recording_finished_event = multiprocessing.get_context("spawn").Event()
         self.shutdown_event = multiprocessing.get_context("spawn").Event()
         self.fill_missing_frames = fill_missing_frames
@@ -41,7 +54,7 @@ class MultiprocessVideoRecorder(SpawnProcess):
         """main loop of the process, runs until the process is terminated"""
         import ffmpegcv  # type: ignore
 
-        with MultiprocessRGBReceiver(self._shared_memory_namespace) as receiver:
+        with MultiprocessRGBReceiver(self._namespace, zenoh_options=self._zenoh_options) as receiver:
             camera_fps = receiver.fps
             camera_period = 1 / camera_fps
 

@@ -6,7 +6,7 @@ from typing import ClassVar
 import numpy as np
 from airo_camera_toolkit.cameras.multiprocess.base_publisher import BaseCameraPublisher
 from airo_camera_toolkit.cameras.multiprocess.base_receiver import BaseCameraReceiver
-from airo_camera_toolkit.cameras.multiprocess.demo_utils import FpsLogger
+from airo_camera_toolkit.cameras.multiprocess.demo_utils import FpsLogger, shut_down_demo
 from airo_camera_toolkit.cameras.multiprocess.frame_data import RGBFrameBuffer
 from airo_camera_toolkit.utils.image_converter import ImageConverter
 from airo_typing import CameraIntrinsicsMatrixType, NumpyFloatImageType, NumpyIntImageType
@@ -40,9 +40,8 @@ class MultiprocessRGBReceiver(BaseCameraReceiver):
 
 
 if __name__ == "__main__":
-    """example of how to use the MultiprocessRGBPublisher and MultiprocessRGBReceiver.
-    You can also use the MultiprocessRGBReceiver in a different process (e.g. in a different python script)
-    """
+    # Example of how to use the MultiprocessRGBPublisher and MultiprocessRGBReceiver.
+    # You can also use the MultiprocessRGBReceiver in a different process (e.g. in a different python script).
     camera_fps = 15
     namespace = "camera"
 
@@ -54,7 +53,7 @@ if __name__ == "__main__":
     publisher = MultiprocessRGBPublisher(
         Zed,
         camera_kwargs={"resolution": Zed.InitParams.RESOLUTION_1080, "fps": camera_fps},
-        shared_memory_namespace=namespace,
+        namespace=namespace,
     )
     publisher.start()
 
@@ -76,7 +75,5 @@ if __name__ == "__main__":
             if key == ord("q"):
                 break
     finally:
-        receiver.stop()
-        publisher.stop()
-        publisher.join()
+        shut_down_demo(receiver, publisher)
         cv2.destroyAllWindows()

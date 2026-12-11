@@ -4,7 +4,7 @@ import multiprocessing
 from typing import Any, ClassVar, Sequence
 
 import numpy as np
-from airo_camera_toolkit.cameras.multiprocess.demo_utils import FpsLogger
+from airo_camera_toolkit.cameras.multiprocess.demo_utils import FpsLogger, shut_down_demo
 from airo_camera_toolkit.cameras.multiprocess.frame_data import RGBDFrameBuffer
 from airo_camera_toolkit.cameras.multiprocess.multiprocess_rgb_camera import (
     MultiprocessRGBPublisher,
@@ -13,6 +13,7 @@ from airo_camera_toolkit.cameras.multiprocess.multiprocess_rgb_camera import (
 from airo_camera_toolkit.cameras.multiprocess.pointcloud_stream import (
     PointCloudPublisherStream,
     PointCloudReceiverStream,
+    to_point_cloud,
 )
 from airo_camera_toolkit.cameras.multiprocess.side_streams import PublisherSideStream, ReceiverSideStream
 from airo_camera_toolkit.cameras.multiprocess.zenoh_reader import DEFAULT_FIRST_MESSAGE_TIMEOUT
@@ -30,17 +31,15 @@ class MultiprocessRGBDPublisher(MultiprocessRGBPublisher):
     def __init__(
         self,
         camera_cls: type,
-        camera_kwargs: dict = {},
-        shared_memory_namespace: str = "camera",
+        camera_kwargs: dict | None = None,
+        namespace: str = "camera",
         enable_pointcloud: bool = True,
         side_streams: Sequence[PublisherSideStream[Any]] = (),
         zenoh_options: ZenohOptions = ZenohOptions(),
     ):
         self.enable_pointcloud = enable_pointcloud
         streams = [*([PointCloudPublisherStream()] if enable_pointcloud else []), *side_streams]
-        super().__init__(
-            camera_cls, camera_kwargs, shared_memory_namespace, side_streams=streams, zenoh_options=zenoh_options
-        )
+        super().__init__(camera_cls, camera_kwargs, namespace, side_streams=streams, zenoh_options=zenoh_options)
 
     def _capture_fields(self) -> dict[str, np.ndarray]:
         """Capture the RGB-D data."""
@@ -58,7 +57,7 @@ class MultiprocessRGBDReceiver(MultiprocessRGBReceiver, RGBDCamera):
 
     def __init__(
         self,
-        shared_memory_namespace: str,
+        namespace: str,
         enable_pointcloud: bool = True,
         timeout: float | None = DEFAULT_FIRST_MESSAGE_TIMEOUT,
         block_until_new_frame: bool = True,
@@ -69,7 +68,7 @@ class MultiprocessRGBDReceiver(MultiprocessRGBReceiver, RGBDCamera):
         self._pointcloud_stream = PointCloudReceiverStream()
         streams = [*([self._pointcloud_stream] if enable_pointcloud else []), *side_streams]
         super().__init__(
-            shared_memory_namespace,
+            namespace,
             block_until_new_frame=block_until_new_frame,
             timeout=timeout,
             side_streams=streams,
@@ -85,13 +84,12 @@ class MultiprocessRGBDReceiver(MultiprocessRGBReceiver, RGBDCamera):
     def retrieve_colored_point_cloud(self) -> PointCloud:
         if not self.enable_pointcloud:
             raise RuntimeError("Cannot retrieve point cloud when point cloud is not enabled.")
-        return self._pointcloud_stream.point_cloud()
+        return to_point_cloud(self._side_message(self._pointcloud_stream))
 
 
 if __name__ == "__main__":
-    """example of how to use the MultiprocessRGBDPublisher and MultiprocessRGBDReceiver.
-    You can also use the MultiprocessRGBDReceiver in a different process (e.g. in a different python script)
-    """
+    # Example of how to use the MultiprocessRGBDPublisher and MultiprocessRGBDReceiver.
+    # You can also use the MultiprocessRGBDReceiver in a different process (e.g. in a different python script).
     camera_fps = 15
 
     import cv2
@@ -131,7 +129,5 @@ if __name__ == "__main__":
             if key == ord("q"):
                 break
     finally:
-        receiver.stop()
-        publisher.stop()
-        publisher.join()
+        shut_down_demo(receiver, publisher)
         cv2.destroyAllWindows()

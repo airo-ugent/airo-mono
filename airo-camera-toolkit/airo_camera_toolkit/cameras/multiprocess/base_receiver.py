@@ -5,13 +5,10 @@ from typing import Any, ClassVar, Self, Sequence
 
 import zenoh
 from airo_camera_toolkit.cameras.multiprocess.frame_data import Frame, FrameLayout, PublisherMetadata, RGBFrameBuffer
+from airo_camera_toolkit.cameras.multiprocess.key_exprs import frame_key, metadata_key, validate_namespace
 from airo_camera_toolkit.cameras.multiprocess.side_streams import ReceiverSideStream
-from airo_camera_toolkit.cameras.multiprocess.zenoh_reader import (
-    DEFAULT_FIRST_MESSAGE_TIMEOUT,
-    ZenohReader,
-    receive_one,
-)
-from airo_camera_toolkit.cameras.multiprocess.zenoh_session import ZenohOptions
+from airo_camera_toolkit.cameras.multiprocess.zenoh_reader import DEFAULT_FIRST_MESSAGE_TIMEOUT, ZenohReader, query_one
+from airo_camera_toolkit.cameras.multiprocess.zenoh_session import ZenohOptions, acquire_session, release_session
 from airo_camera_toolkit.interfaces import RGBCamera
 from airo_typing import CameraResolutionType
 from loguru import logger
@@ -20,9 +17,10 @@ from loguru import logger
 class BaseCameraReceiver(RGBCamera, ABC):
     """Base class for camera receivers that read frame data published over Zenoh.
 
-    Each receiver owns a Zenoh session. You must call :meth:`stop` when you are done with a
-    receiver (or use it as a context manager): the session's subscriber threads are not daemon
-    threads, so a receiver that is never stopped keeps the Python interpreter from exiting.
+    You must call :meth:`stop` when you are done with a receiver (or use it as a context manager):
+    the subscriber threads of Zenoh are not daemon threads, so a receiver that is never stopped keeps
+    the Python interpreter from exiting. The receivers of a process share one Zenoh session, which
+    closes with the last receiver.
 
     The arrays returned by the ``retrieve_*`` methods are read-only views into
     the last received frame, so they are not copied out of the payload.  Call
@@ -38,7 +36,7 @@ class BaseCameraReceiver(RGBCamera, ABC):
 
     def __init__(
         self,
-        shared_memory_namespace: str,
+        namespace: str,
         block_until_new_frame: bool = True,
         timeout: float | None = DEFAULT_FIRST_MESSAGE_TIMEOUT,
         side_streams: Sequence[ReceiverSideStream[Any]] = (),
@@ -47,8 +45,7 @@ class BaseCameraReceiver(RGBCamera, ABC):
         """Initialize the camera receiver.
 
         Args:
-            shared_memory_namespace: Zenoh key expression the publisher publishes on (the
-                ``shared_memory_namespace`` of the publisher)
+            namespace: Name of the camera (the ``namespace`` of the publisher)
             block_until_new_frame: Whether to block until a new frame is available
             timeout: Maximum seconds to wait for the publisher to send its first
                 message, for each of the key expressions this receiver subscribes
@@ -56,15 +53,19 @@ class BaseCameraReceiver(RGBCamera, ABC):
                 *block_until_new_frame* is set.  ``None`` waits indefinitely, so
                 ``grab_images()`` then blocks forever if the publisher stops.
             side_streams: Data the publisher publishes on its own key expression, to receive next to the frames.
+                At most one of them may match its messages to the frames, as the point cloud does.
             zenoh_options: How to connect to the publisher, which must use the same options. With
                 ``shm`` disabled here, frames the publisher sends through shared memory are copied.
 
         Raises:
             TimeoutError: If the publisher does not publish within *timeout*.
+            ValueError: If *namespace* is not valid, or more than one side stream matches the frames.
         """
         super().__init__()
 
-        self._shared_memory_namespace = shared_memory_namespace
+        if sum(stream.matches_frames for stream in side_streams) > 1:
+            raise ValueError("At most one side stream can match its messages to the frames.")
+        self._namespace = validate_namespace(namespace)
         self._block_until_new_frame = block_until_new_frame
         self._timeout = timeout
         self._side_streams = list(side_streams)
@@ -72,8 +73,10 @@ class BaseCameraReceiver(RGBCamera, ABC):
         self._reader: ZenohReader[Any] | None = None
         # Every reader declared with _declare_reader(), undeclared by stop().
         self._readers: list[ZenohReader[Any]] = []
-        # The frame read by the last grab_images(); the constructor grabs the first one.
+        self._side_readers: list[tuple[ReceiverSideStream[Any], ZenohReader[Any]]] = []
+        # The frame and side stream messages read by the last grab_images(); the constructor grabs the first.
         self._last_frame: Any = None
+        self._side_messages: dict[ReceiverSideStream[Any], Any] = {}
         # Open while connected; None once stopped.
         self._session: zenoh.Session | None = None
 
@@ -86,31 +89,23 @@ class BaseCameraReceiver(RGBCamera, ABC):
             TimeoutError: If the publisher does not publish within the
                 receiver's timeout.
         """
-        # Open a Zenoh session for receiving
-        # The receiver keeps SHM enabled when the publisher does, or it would not receive SHM frames
-        # without a copy. It does not allocate a pool, so it skips the publisher's "SHM is off" warning.
-        self._session = zenoh.open(self._zenoh_options.config())
+        self._session = acquire_session(self._zenoh_options)
 
         try:
-            # Read static camera information
             self._metadata = self._read_metadata()
             self._resolution = self._metadata.resolution
             self._fps = int(self._metadata.fps)
-
-            # Set up the frame reader
-            self._setup_frame_reader(self._resolution)
-
-            # Grab first frame
+            self._setup_readers(self._resolution)
             self.grab_images()
         except BaseException:
-            # If any exception occurs, clean up here.
+            # A receiver whose constructor raised cannot be stopped by its caller.
             self.stop()
             raise
 
     def reconnect(self) -> None:
         """Re-establish the connection to the publisher.
 
-        Closes the Zenoh session, opens a new one and reads the publisher's
+        Stops the receiver, connects it again and reads the publisher's
         resolution and fps again.
 
         Arrays retrieved before this call keep pointing at their own payload and
@@ -123,15 +118,15 @@ class BaseCameraReceiver(RGBCamera, ABC):
         self.stop()
         self._connect()
 
-    def _setup_frame_reader(self, resolution: CameraResolutionType) -> None:
-        """Set up the main frame data reader."""
-        self._reader = self._declare_reader(self._shared_memory_namespace, self._frame_type.layout(*resolution))
+    def _setup_readers(self, resolution: CameraResolutionType) -> None:
+        """Subscribe to the frames and to the side streams."""
+        self._reader = self._declare_reader(frame_key(self._namespace), self._frame_type.layout(*resolution))
         # Message count of the frame in self._last_frame; 0 means "nothing read yet".
         self._consumed_count = 0
 
         for stream in self._side_streams:
-            key_expr = stream.key_expr(self._shared_memory_namespace)
-            stream.reader = self._declare_reader(key_expr, stream.layout(resolution))
+            key_expr = stream.key_expr(self._namespace)
+            self._side_readers.append((stream, self._declare_reader(key_expr, stream.layout(resolution))))
 
     def _declare_reader(self, key_expr: str, layout: FrameLayout[Frame]) -> ZenohReader[Frame]:
         """Subscribe to *key_expr*, after checking that the publisher writes frames with *layout* to it.
@@ -149,11 +144,9 @@ class BaseCameraReceiver(RGBCamera, ABC):
 
     def _read_metadata(self) -> PublisherMetadata:
         """Read the resolution, fps and stream layouts announced by the publisher."""
-        key_expr = f"{self._shared_memory_namespace}_metadata"
+        key_expr = metadata_key(self._namespace)
         logger.info(f"Reading publisher metadata from {key_expr}")
-        metadata = PublisherMetadata.from_json(
-            receive_one(self._open_session, key_expr, timeout=self._timeout).decode()
-        )
+        metadata = PublisherMetadata.from_json(query_one(self._open_session, key_expr, timeout=self._timeout).decode())
         logger.info(f"Camera resolution: {metadata.resolution}, FPS: {metadata.fps}")
         return metadata
 
@@ -194,10 +187,14 @@ class BaseCameraReceiver(RGBCamera, ABC):
         if self._block_until_new_frame:
             self._wait_for_message(reader, self._consumed_count)
         self._last_frame, self._consumed_count = reader.read()
-        for stream in self._side_streams:
-            self._last_frame, self._consumed_count = stream.sync(
-                reader, self._last_frame, self._consumed_count, self._wait_for_message
+        for stream, stream_reader in self._side_readers:
+            self._last_frame, self._consumed_count, self._side_messages[stream] = stream.sync(
+                stream_reader, reader, self._last_frame, self._consumed_count, self._wait_for_message
             )
+
+    def _side_message(self, stream: ReceiverSideStream[Frame]) -> Frame:
+        """The message of *stream* that belongs to the frame read last."""
+        return self._side_messages[stream]
 
     def _wait_for_message(self, reader: ZenohReader[Any], after: int) -> None:
         """Block until *reader* has a message newer than message count *after*.
@@ -212,7 +209,7 @@ class BaseCameraReceiver(RGBCamera, ABC):
             )
 
     def stop(self) -> None:
-        """Undeclare the readers and close the Zenoh session.
+        """Undeclare the readers and give back the Zenoh session.
 
         Call this when you are done with the receiver, or use the receiver as a context manager.
         Safe to call more than once. After stopping, :meth:`grab_images` raises until
@@ -223,9 +220,11 @@ class BaseCameraReceiver(RGBCamera, ABC):
         for reader in self._readers:
             reader.stop()
         self._readers.clear()
+        self._side_readers.clear()
+        self._side_messages.clear()
         self._reader = None
-        self._session.close()
         self._session = None
+        release_session(self._zenoh_options)
 
     @property
     def _open_session(self) -> zenoh.Session:

@@ -5,7 +5,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from airo_camera_toolkit.cameras.multiprocess.pointcloud_stream import read_matching_point_cloud
+from airo_camera_toolkit.cameras.multiprocess.pointcloud_stream import PointCloudReceiverStream
 
 
 @dataclass
@@ -53,8 +53,8 @@ class _Publisher:
         """Match the latest frame to its point cloud; return their frame ids."""
         frame_reader = self.readers["frame"]
         frame, frame_count = frame_reader.read()
-        frame, _, point_cloud = read_matching_point_cloud(
-            frame_reader, frame, frame_count, self.readers["pointcloud"], self.wait  # type: ignore[arg-type]
+        frame, _, point_cloud = PointCloudReceiverStream().sync(
+            self.readers["pointcloud"], frame_reader, frame, frame_count, self.wait  # type: ignore[arg-type]
         )
         return int(frame.frame_id.item()), int(point_cloud.frame_id.item())
 

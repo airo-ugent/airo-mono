@@ -1,10 +1,10 @@
 """Publisher and receiver classes for multiprocess Zed camera sharing."""
 
 import multiprocessing
-import time
 from typing import Any, ClassVar
 
 import numpy as np
+from airo_camera_toolkit.cameras.multiprocess.demo_utils import shut_down_demo
 from airo_camera_toolkit.cameras.multiprocess.frame_data import (
     BaseFrameBuffer,
     FrameLayout,
@@ -27,13 +27,13 @@ from airo_typing import CameraResolutionType, PointCloud
 # Published as the camera pose when positional tracking is disabled, so receivers cannot mistake it for a pose.
 _NO_CAMERA_POSE = np.full((4, 4), np.nan)
 
-SPATIAL_MAP_SUFFIX = "_spatial_map"
+SPATIAL_MAP_NAME = "spatial_map"
 
 
 class SpatialMapPublisherStream(PublisherSideStream[SpatialMapBuffer]):
     """Publishes the Zed's spatial map every ``refresh_interval`` frames."""
 
-    key_suffix = SPATIAL_MAP_SUFFIX
+    name = SPATIAL_MAP_NAME
 
     def __init__(self, max_chunks: int, max_points: int, refresh_interval: int) -> None:
         self.max_chunks = max_chunks
@@ -41,6 +41,7 @@ class SpatialMapPublisherStream(PublisherSideStream[SpatialMapBuffer]):
         self.refresh_interval = refresh_interval
 
     def setup(self, resolution: CameraResolutionType) -> FrameLayout[SpatialMapBuffer]:
+        """Allocate the staging buffers for the largest spatial map that fits."""
         self._chunks_updated = np.zeros(self.max_chunks, dtype=np.bool_)
         self._chunk_sizes = np.zeros(self.max_chunks, dtype=np.int32)
         self._point_positions = np.zeros((self.max_points, 3), dtype=np.float32)
@@ -48,9 +49,16 @@ class SpatialMapPublisherStream(PublisherSideStream[SpatialMapBuffer]):
         return SpatialMapBuffer.layout(self.max_chunks, self.max_points)
 
     def due(self, frame_id: int) -> bool:
+        """Whether the spatial map is refreshed at frame *frame_id*."""
         return frame_id % self.refresh_interval == 0
 
     def capture(self, camera: Any, frame_id: int, frame_timestamp: float) -> SpatialMapBuffer:
+        """Update the spatial map of the Zed *camera* and stage it.
+
+        Raises:
+            TypeError: If *camera* is not a Zed.
+            RuntimeError: If the spatial map does not fit in the preallocated buffers.
+        """
         if not isinstance(camera, Zed):
             raise TypeError(f"The spatial map needs a Zed camera, but the camera is a {type(camera).__name__}.")
         camera.request_spatial_map_update()
@@ -91,18 +99,18 @@ class SpatialMapReceiverStream(ReceiverSideStream[SpatialMapBuffer]):
     ``frame_id`` than the frame it is read after.
     """
 
-    key_suffix = SPATIAL_MAP_SUFFIX
+    name = SPATIAL_MAP_NAME
 
     def __init__(self, max_chunks: int, max_points: int) -> None:
         self.max_chunks = max_chunks
         self.max_points = max_points
 
     def layout(self, resolution: CameraResolutionType) -> FrameLayout[SpatialMapBuffer]:
+        """The wire format of a spatial map of at most ``max_chunks`` chunks and ``max_points`` points."""
         return SpatialMapBuffer.layout(self.max_chunks, self.max_points)
 
-    def spatial_map(self) -> ZedSpatialMap:
-        """Reconstruct the spatial map from the message read last."""
-        buf = self.last
+    def spatial_map(self, buf: SpatialMapBuffer) -> ZedSpatialMap:
+        """Reconstruct the spatial map from a received message."""
         num_chunks = int(buf.num_chunks.item())
         chunk_sizes = buf.chunk_sizes[:num_chunks]
         # Split the concatenated points at the chunk boundaries. The copies decouple the chunks
@@ -121,7 +129,7 @@ class MultiprocessZedPublisher(MultiprocessStereoRGBDPublisher):
     """Publishes Zed camera data including positional tracking and spatial mapping over Zenoh.
 
     Publishes the frames of :class:`MultiprocessStereoRGBDPublisher` with the camera pose added,
-    and the spatial map (if enabled) on the ``<namespace>_spatial_map`` key expression.
+    and the spatial map (if enabled) on the ``<namespace>/spatial_map`` key expression.
     """
 
     _frame_type: ClassVar[type[StereoRGBDFrameBuffer]] = ZedFrameBuffer
@@ -129,14 +137,15 @@ class MultiprocessZedPublisher(MultiprocessStereoRGBDPublisher):
     def __init__(
         self,
         camera_cls: type,
-        camera_kwargs: dict = {},
-        shared_memory_namespace: str = "camera",
+        camera_kwargs: dict | None = None,
+        namespace: str = "camera",
         enable_pointcloud: bool = True,
         max_spatial_map_chunks: int = 10000,
         max_spatial_map_points: int = 1000000,
         map_refresh_interval: int = 5,  # Map is refreshed every N frames
         zenoh_options: ZenohOptions = ZenohOptions(),
     ):
+        camera_kwargs = camera_kwargs or {}
         self.enable_positional_tracking = camera_kwargs.get("camera_tracking_params") is not None
         self.enable_spatial_mapping = camera_kwargs.get("camera_mapping_params") is not None
         spatial_map_streams = (
@@ -147,7 +156,7 @@ class MultiprocessZedPublisher(MultiprocessStereoRGBDPublisher):
         super().__init__(
             camera_cls,
             camera_kwargs,
-            shared_memory_namespace,
+            namespace,
             enable_pointcloud=enable_pointcloud,
             side_streams=spatial_map_streams,
             zenoh_options=zenoh_options,
@@ -166,13 +175,14 @@ class MultiprocessZedReceiver(MultiprocessStereoRGBDReceiver):
 
     def __init__(
         self,
-        shared_memory_namespace: str,
+        namespace: str,
         enable_pointcloud: bool = True,
         enable_positional_tracking: bool = False,
         enable_spatial_mapping: bool = False,
         max_spatial_map_chunks: int = 10000,
         max_spatial_map_points: int = 1000000,
         timeout: float | None = DEFAULT_FIRST_MESSAGE_TIMEOUT,
+        block_until_new_frame: bool = True,
         zenoh_options: ZenohOptions = ZenohOptions(),
     ) -> None:
         self.enable_positional_tracking = enable_positional_tracking
@@ -180,9 +190,10 @@ class MultiprocessZedReceiver(MultiprocessStereoRGBDReceiver):
         self._spatial_map_stream = SpatialMapReceiverStream(max_spatial_map_chunks, max_spatial_map_points)
 
         super().__init__(
-            shared_memory_namespace,
+            namespace,
             enable_pointcloud=enable_pointcloud,
             timeout=timeout,
+            block_until_new_frame=block_until_new_frame,
             side_streams=[self._spatial_map_stream] if enable_spatial_mapping else [],
             zenoh_options=zenoh_options,
         )
@@ -204,13 +215,12 @@ class MultiprocessZedReceiver(MultiprocessStereoRGBDReceiver):
         """
         if not self.enable_spatial_mapping:
             raise RuntimeError("Cannot retrieve spatial map when it is not enabled.")
-        return self._spatial_map_stream.spatial_map()
+        return self._spatial_map_stream.spatial_map(self._side_message(self._spatial_map_stream))
 
 
 if __name__ == "__main__":
-    """example of how to use the MultiprocessRGBDPublisher and MultiprocessRGBDReceiver.
-    You can also use the MultiprocessRGBDReceiver in a different process (e.g. in a different python script)
-    """
+    # Example of how to use the MultiprocessZedPublisher and MultiprocessZedReceiver.
+    # You can also use the MultiprocessZedReceiver in a different process (e.g. in a different python script).
     import cv2
     import rerun as rr
 
@@ -219,7 +229,8 @@ if __name__ == "__main__":
         Convert points from camera frame (X right, Y down, Z forward)
         to Rerun frame (X right, Y forward, Z up).
         """
-        assert points_cam.shape[1] == 3
+        if points_cam.shape[1] != 3:
+            raise ValueError(f"Expected points of shape (N, 3), but got {points_cam.shape}.")
 
         points_rerun = np.empty_like(points_cam)
 
@@ -251,10 +262,6 @@ if __name__ == "__main__":
 
     receiver = MultiprocessZedReceiver("camera", enable_positional_tracking=True, enable_spatial_mapping=True)
     try:
-        # while not receiver.is_ready():
-        #     logger.warning("Waiting for receiver to be ready...")
-        #     time.sleep(1.0)
-
         receiver.grab_images()
 
         with np.printoptions(precision=3, suppress=True):
@@ -269,7 +276,6 @@ if __name__ == "__main__":
         cv2.namedWindow("RGB Image Right", cv2.WINDOW_NORMAL)
         cv2.namedWindow("Depth Map", cv2.WINDOW_NORMAL)
         cv2.namedWindow("Depth Image", cv2.WINDOW_NORMAL)
-        # cv2.namedWindow("Confidence Map", cv2.WINDOW_NORMAL)
 
         rr.init(f"{MultiprocessZedReceiver.__name__}")
         rr.spawn(memory_limit="2GB")
@@ -289,20 +295,13 @@ if __name__ == "__main__":
         log_point_cloud = False
         log_spatial_map = True
 
-        time_current = None
-        time_previous = None
-
         while True:
-            time_previous = time_current
-            time_current = time.time()
-
             # Retrieve images and data from the last received frame
             receiver.grab_images()
             image = receiver.retrieve_rgb_image_as_int()
             image_right = receiver.retrieve_rgb_image_as_int(view=StereoRGBDCamera.RIGHT_RGB)
             depth_map = receiver.retrieve_depth_map()
             depth_image = receiver.retrieve_depth_image()
-            # confidence_map = receiver.retrieve_confidence_map()
             point_cloud = receiver.retrieve_colored_point_cloud()
 
             image_bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
@@ -316,7 +315,6 @@ if __name__ == "__main__":
             cv2.imshow("RGB Image Right", image_right_bgr)
             cv2.imshow("Depth Map", depth_map)
             cv2.imshow("Depth Image", depth_image)
-            # cv2.imshow("Confidence Map", confidence_map)
 
             # If enabled, log point cloud to rerun
             if log_point_cloud:
@@ -370,6 +368,4 @@ if __name__ == "__main__":
             elif key == ord("l"):
                 log_point_cloud = not log_point_cloud
     finally:
-        receiver.stop()
-        publisher.stop()
-        publisher.join()
+        shut_down_demo(receiver, publisher)

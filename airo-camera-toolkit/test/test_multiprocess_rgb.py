@@ -92,7 +92,7 @@ def publisher(namespace):
     multiprocessing.set_start_method("spawn", force=True)
     pub = MultiprocessRGBPublisher(
         camera_cls=MockRGBCamera,
-        shared_memory_namespace=namespace,
+        namespace=namespace,
     )
     pub.start()
     yield pub
@@ -286,7 +286,7 @@ def test_receiver_reconnects_after_publisher_restart():
     restart_namespace = f"test_camera_restart_{uuid.uuid4().hex[:8]}"
 
     def start_publisher() -> MultiprocessRGBPublisher:
-        pub = MultiprocessRGBPublisher(camera_cls=MockRGBCamera, shared_memory_namespace=restart_namespace)
+        pub = MultiprocessRGBPublisher(camera_cls=MockRGBCamera, namespace=restart_namespace)
         pub.start()
         return pub
 

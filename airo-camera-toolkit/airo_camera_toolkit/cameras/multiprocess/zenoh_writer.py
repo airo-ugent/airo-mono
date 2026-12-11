@@ -7,19 +7,16 @@ import zenoh
 from airo_camera_toolkit.cameras.multiprocess.frame_data import Frame, FrameLayout
 from loguru import logger
 
-# Upper bound on the shared memory pool of a single writer.  The number of
-# in-flight frames the pool can hold is derived from this and the frame size, so
-# small (metadata) messages get a deep pool while multi-megabyte frames do not
-# each reserve hundreds of megabytes of /dev/shm.
-_MAX_POOL_BYTES = 128 * 1024 * 1024  # 128 MB
-# Bounds on the derived pool depth.  A deeper pool means slow consumers are less
-# likely to stall the publisher; two frames is the minimum for double buffering.
+# Upper bound on the SHM pool of a single writer. The number of in-flight frames the pool holds is derived
+# from this and the frame size, so small messages get a deep pool, and multi-megabyte frames do not each
+# reserve hundreds of megabytes.
+_MAX_POOL_BYTES = 128 * 1024 * 1024
+# Bounds on that number: two frames is the minimum for double buffering, and a deeper pool makes it less
+# likely that slow consumers stall the publisher.
 _MIN_POOL_FRAMES = 2
 _MAX_POOL_FRAMES = 32
-# The default (Talc) backend needs at least a page, and its bookkeeping costs
-# roughly one allocation's worth of space, so pools are sized with one frame of
-# slack and never go below this floor.
-_MIN_POOL_BYTES = 1024 * 1024  # 1 MB
+# The allocator of the default SHM backend needs at least a page, and its bookkeeping takes about one frame.
+_MIN_POOL_BYTES = 1024 * 1024
 # Minimum seconds between "SHM pool full" warnings, so a stalled consumer does not flood the log at the frame rate.
 _DROP_WARNING_INTERVAL = 5.0
 
@@ -45,11 +42,17 @@ class ZenohWriter(Generic[Frame]):
 
     Each frame is serialized field by field into a buffer that is reused across frames (Zenoh
     copies it when publishing), or, with ``shm``, into a buffer allocated from a
-    :class:`zenoh.shm.ShmProvider` pool, which Zenoh hands to subscribers without a copy.
+    :class:`zenoh.shm.ShmProvider` pool, which Zenoh passes to subscribers on the same host by
+    reference rather than over a socket. The Python bindings expose neither a pool buffer nor a
+    received one through the buffer protocol, so each field is copied once more into the buffer
+    when writing, and a :class:`ZenohReader` copies the frame out when reading.
 
-    If the SHM pool is momentarily full (all buffers still in flight to slow
-    consumers) the frame is dropped and a warning is logged.  This matches
-    Zenoh's ``CongestionControl.DROP`` semantics used on the publisher.
+    Frames are published with ``CongestionControl.DROP``, so a slow consumer never blocks the
+    publisher. With ``shm``, a frame is dropped, and a warning is logged, when all the buffers
+    of the pool are still in flight. Without ``shm``, frames the network stack cannot take are
+    dropped silently; receivers notice a publisher that dropped all of them through their timeout.
+
+    A writer is not thread-safe: call it from one thread.
 
     Args:
         session: An open :class:`zenoh.Session`.
@@ -123,16 +126,13 @@ class ZenohWriter(Generic[Frame]):
                 The wire format is a bare byte concatenation, so publishing
                 such a frame would silently corrupt it for every receiver.
         """
-        # Validate before allocating: the receiver has no way to detect a field
-        # whose dtype or shape drifted from the layout.
         self._layout.validate(msg)
 
         buf = self._acquire_buffer()
         if buf is None:
             return
-        # The validation above guarantees the field bytes sum to _frame_size, so the buffer is
-        # written completely.  That matters because SHM buffers come from a recycled pool: an
-        # unfilled tail would publish bytes left behind by an earlier frame.
+        # Validation guarantees that the fields fill the buffer completely. SHM buffers are recycled, so
+        # an unfilled tail would publish the bytes of an earlier frame.
         self._layout.write_into(msg, buf)
         self._publisher.put(zenoh.ZBytes(buf))
 

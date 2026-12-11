@@ -30,6 +30,7 @@ class Spec:
 
 
 def _spec_of(frame_type: type, name: str, hints: dict[str, Any]) -> Spec:
+    """The :class:`Spec` in the annotation of field *name* of *frame_type*."""
     for meta in get_args(hints[name])[1:]:
         if isinstance(meta, Spec):
             return meta
@@ -48,6 +49,7 @@ class FieldLayout:
 
     @property
     def nbytes(self) -> int:
+        """Size of the field in bytes."""
         return int(np.prod(self.shape, dtype=np.int64)) * self.dtype.itemsize
 
 
@@ -139,7 +141,7 @@ class FrameLayout(Generic[Frame]):
             if isinstance(buf, (memoryview, bytearray)) and arr.flags.c_contiguous:
                 buf[start:end] = memoryview(arr).cast("B")
             else:
-                # Zenoh's SHM buffers only accept bytes, as do non-contiguous arrays.
+                # Zenoh's SHM buffers only accept bytes (as slice assignment), and so do non-contiguous arrays.
                 buf[start:end] = arr.tobytes()
 
     def deserialize(self, data: bytes) -> Frame:
@@ -168,8 +170,7 @@ class FrameLayout(Generic[Frame]):
 
         kwargs: dict[str, np.ndarray] = {}
         for field, start, end in self._spans:
-            # np.frombuffer views into data (rather than slicing it, which copies) and
-            # keeps it alive through arr.base.  The view is read-only because bytes is.
+            # frombuffer views into data instead of copying it, and keeps it alive. The view is read-only because bytes is.
             count = (end - start) // field.dtype.itemsize
             kwargs[field.name] = np.frombuffer(data, dtype=field.dtype, count=count, offset=start).reshape(field.shape)
         return self.frame_type(**kwargs)
@@ -190,10 +191,12 @@ class PublisherMetadata:
     streams: dict[str, list[list[Any]]]
 
     def to_json(self) -> str:
+        """Serialize to a JSON string, for :meth:`from_json`."""
         return json.dumps(dataclasses.asdict(self))
 
     @staticmethod
     def from_json(data: str) -> "PublisherMetadata":
+        """Deserialize the output of :meth:`to_json`."""
         fields = json.loads(data)
         return PublisherMetadata(
             resolution=(int(fields["resolution"][0]), int(fields["resolution"][1])),
@@ -224,6 +227,7 @@ class PublisherMetadata:
 
 
 def _format_description(description: list[list[Any]]) -> str:
+    """A one-line, human-readable form of :meth:`FrameLayout.describe`."""
     return ", ".join(f"{name}: {dtype}{tuple(shape)}" for name, dtype, shape in description)
 
 
@@ -313,6 +317,7 @@ class PointCloudFrameBuffer(BaseFrameBuffer):
 
     @classmethod
     def layout(cls, width: int, height: int) -> FrameLayout[Self]:
+        """The wire format of the point cloud of a camera with the given resolution."""
         return FrameLayout.of(cls, num_points=width * height)
 
 
@@ -332,4 +337,5 @@ class SpatialMapBuffer(BaseFrameBuffer):
 
     @classmethod
     def layout(cls, max_chunks: int, max_points: int) -> FrameLayout[Self]:
+        """The wire format of a spatial map of at most *max_chunks* chunks and *max_points* points."""
         return FrameLayout.of(cls, max_chunks=max_chunks, max_points=max_points)

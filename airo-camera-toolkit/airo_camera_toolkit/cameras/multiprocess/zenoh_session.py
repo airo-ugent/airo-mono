@@ -1,6 +1,8 @@
 """Opening the Zenoh sessions used by the multiprocess publishers and receivers."""
 
 import json
+import os
+import threading
 from dataclasses import dataclass
 
 import zenoh
@@ -45,3 +47,36 @@ class ZenohOptions:
             conf.insert_json5("connect/endpoints", json.dumps([self.router_endpoint]))
 
         return conf
+
+
+# Zenoh advises one session per process, so the publishers and receivers of a process share one for each
+# set of options. The process id is part of the key because a forked child must not reuse its parent's session.
+_sessions: dict[tuple[int, ZenohOptions], tuple[zenoh.Session, int]] = {}
+_sessions_lock = threading.Lock()
+
+
+def acquire_session(options: ZenohOptions) -> zenoh.Session:
+    """Return this process's session for *options*, opening it if no publisher or receiver uses it yet.
+
+    Every call must be paired with a call to :func:`release_session` with the same options.
+    """
+    key = (os.getpid(), options)
+    with _sessions_lock:
+        if key in _sessions:
+            session, users = _sessions[key]
+        else:
+            session, users = zenoh.open(options.config()), 0
+        _sessions[key] = (session, users + 1)
+        return session
+
+
+def release_session(options: ZenohOptions) -> None:
+    """Give back a session from :func:`acquire_session`, closing it once nothing uses it anymore."""
+    key = (os.getpid(), options)
+    with _sessions_lock:
+        session, users = _sessions[key]
+        if users > 1:
+            _sessions[key] = (session, users - 1)
+            return
+        del _sessions[key]
+    session.close()

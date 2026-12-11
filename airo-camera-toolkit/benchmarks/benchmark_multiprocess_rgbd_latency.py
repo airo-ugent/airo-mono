@@ -150,7 +150,7 @@ def run_benchmark(duration: float, namespace: str, fps: float, shm: bool) -> Non
     publisher = MultiprocessRGBDPublisher(
         camera_cls=MockFullHDRGBDCamera,
         camera_kwargs={"fps": fps},
-        shared_memory_namespace=namespace,
+        namespace=namespace,
         enable_pointcloud=False,
         zenoh_options=zenoh_options,
     )

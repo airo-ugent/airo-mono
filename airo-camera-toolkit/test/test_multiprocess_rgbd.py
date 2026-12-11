@@ -81,7 +81,7 @@ class MockRGBDCamera(RGBDCamera):
 def namespace():
     multiprocessing.set_start_method("spawn", force=True)
     namespace = f"test_rgbd_mock_{uuid.uuid4().hex[:8]}"
-    publisher = MultiprocessRGBDPublisher(camera_cls=MockRGBDCamera, shared_memory_namespace=namespace)
+    publisher = MultiprocessRGBDPublisher(camera_cls=MockRGBDCamera, namespace=namespace)
     publisher.start()
     yield namespace
     publisher.stop()

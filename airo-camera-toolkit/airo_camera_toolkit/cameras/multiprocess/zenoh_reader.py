@@ -1,6 +1,7 @@
 """Zenoh-based reader for inter-process frame buffer communication."""
 
 import threading
+import time
 from typing import Callable, Generic, TypeVar
 
 import zenoh
@@ -12,6 +13,9 @@ from loguru import logger
 DEFAULT_FIRST_MESSAGE_TIMEOUT = 30.0
 # Seconds between warnings while waiting for a first message.
 _WARN_EVERY = 10.0
+# Seconds a single query waits for replies, and between queries that got none.
+_QUERY_TIMEOUT = 1.0
+_QUERY_RETRY_PERIOD = 0.1
 
 T = TypeVar("T")
 
@@ -23,8 +27,8 @@ class ZenohReader(Generic[T]):
     stores a reference to the latest payload, so it keeps up with the publisher
     even when the consuming thread is busy: Zenoh queues samples without bound
     for a callback that falls behind. The payload is copied out of Zenoh (which
-    cannot be avoided, since Zenoh payloads do not expose the buffer protocol)
-    only when it is read, so frames that are never read are never copied.
+    cannot be avoided, since Zenoh payloads, shared memory ones included, do not expose the buffer
+    protocol) only when it is read, so frames that are never read are never copied.
     A :class:`threading.Lock` guards the latest payload so the calling thread
     can safely call :meth:`__call__` at any time.
     The constructor blocks until the first message on *key_expr* arrives.
@@ -153,19 +157,31 @@ class ZenohReader(Generic[T]):
             logger.debug(f"ZenohReader: error while undeclaring subscriber: {e}")
 
 
-def receive_one(session: zenoh.Session, key_expr: str, timeout: float | None = DEFAULT_FIRST_MESSAGE_TIMEOUT) -> bytes:
-    """Wait for the next message on *key_expr* and return its payload.
+def query_one(session: zenoh.Session, key_expr: str, timeout: float | None = DEFAULT_FIRST_MESSAGE_TIMEOUT) -> bytes:
+    """Query *key_expr* until a queryable answers, and return the payload of its reply.
 
     Args:
         session: An open :class:`zenoh.Session`.
-        key_expr: Zenoh key expression to subscribe to.
-        timeout: Maximum seconds to wait, or ``None`` to wait indefinitely.
+        key_expr: Zenoh key expression that a queryable answers on.
+        timeout: Maximum seconds to wait for a reply, or ``None`` to wait indefinitely.
 
     Raises:
-        TimeoutError: If no message arrives within *timeout*.
+        TimeoutError: If nothing replies within *timeout*.
     """
-    reader = ZenohReader(session, key_expr, bytes, timeout)
-    try:
-        return reader.read()[0]
-    finally:
-        reader.stop()
+    deadline = None if timeout is None else time.monotonic() + timeout
+    next_warning = time.monotonic() + _WARN_EVERY
+    while True:
+        for reply in session.get(key_expr, timeout=_QUERY_TIMEOUT):
+            if reply.ok is not None:
+                return reply.ok.payload.to_bytes()
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            raise TimeoutError(
+                f"Timed out after {timeout}s waiting for a reply on '{key_expr}'. "
+                "Is the publisher running and publishing on this namespace?"
+            )
+        if now >= next_warning:
+            logger.warning(f"Still waiting for a reply on '{key_expr}'.")
+            next_warning = now + _WARN_EVERY
+        # A query without a queryable ends at once, so do not spin.
+        time.sleep(_QUERY_RETRY_PERIOD)

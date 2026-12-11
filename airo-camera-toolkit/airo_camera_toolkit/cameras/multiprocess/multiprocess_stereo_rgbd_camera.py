@@ -1,10 +1,10 @@
 """Publisher and receiver classes for multiprocess stereo RGBD camera sharing."""
 
 import multiprocessing
-import time
 from typing import ClassVar
 
 import numpy as np
+from airo_camera_toolkit.cameras.multiprocess.demo_utils import shut_down_demo
 from airo_camera_toolkit.cameras.multiprocess.frame_data import StereoRGBDFrameBuffer
 from airo_camera_toolkit.cameras.multiprocess.multiprocess_rgbd_camera import (
     MultiprocessRGBDPublisher,
@@ -71,9 +71,8 @@ class MultiprocessStereoRGBDReceiver(MultiprocessRGBDReceiver, StereoRGBDCamera)
 
 
 if __name__ == "__main__":
-    """example of how to use the MultiprocessRGBDPublisher and MultiprocessRGBDReceiver.
-    You can also use the MultiprocessRGBDReceiver in a different process (e.g. in a different python script)
-    """
+    # Example of how to use the MultiprocessStereoRGBDPublisher and MultiprocessStereoRGBDReceiver.
+    # You can also use the MultiprocessStereoRGBDReceiver in a different process (e.g. in a different python script).
     import cv2
     from airo_camera_toolkit.cameras.zed.zed import Zed
 
@@ -94,10 +93,6 @@ if __name__ == "__main__":
     publisher.start()
     receiver = MultiprocessStereoRGBDReceiver("camera")
     try:
-        # while not receiver.is_ready():
-        #     logger.warning("Waiting for receiver to be ready...")
-        #     time.sleep(1.0)
-
         receiver.grab_images()
 
         with np.printoptions(precision=3, suppress=True):
@@ -112,7 +107,6 @@ if __name__ == "__main__":
         cv2.namedWindow("RGB Image Right", cv2.WINDOW_NORMAL)
         cv2.namedWindow("Depth Map", cv2.WINDOW_NORMAL)
         cv2.namedWindow("Depth Image", cv2.WINDOW_NORMAL)
-        # cv2.namedWindow("Confidence Map", cv2.WINDOW_NORMAL)
 
         import rerun as rr
 
@@ -120,19 +114,12 @@ if __name__ == "__main__":
 
         log_point_cloud = False
 
-        time_current = None
-        time_previous = None
-
         while True:
-            time_previous = time_current
-            time_current = time.time()
-
             receiver.grab_images()
             image = receiver.retrieve_rgb_image_as_int()
             image_right = receiver.retrieve_rgb_image_as_int(view=StereoRGBDCamera.RIGHT_RGB)
             depth_map = receiver.retrieve_depth_map()
             depth_image = receiver.retrieve_depth_image()
-            # confidence_map = receiver.retrieve_confidence_map()
             point_cloud = receiver.retrieve_colored_point_cloud()
 
             image_bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
@@ -142,7 +129,6 @@ if __name__ == "__main__":
             cv2.imshow("RGB Image Right", image_right_bgr)
             cv2.imshow("Depth Map", depth_map)
             cv2.imshow("Depth Image", depth_image)
-            # cv2.imshow("Confidence Map", confidence_map)
 
             if log_point_cloud:
                 # Received arrays are read-only views, so replace NaNs in a copy. Colors are uint8 and cannot be NaN.
@@ -158,6 +144,4 @@ if __name__ == "__main__":
             elif key == ord("l"):
                 log_point_cloud = not log_point_cloud
     finally:
-        receiver.stop()
-        publisher.stop()
-        publisher.join()
+        shut_down_demo(receiver, publisher)
