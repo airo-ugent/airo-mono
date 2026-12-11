@@ -7,12 +7,17 @@ This project uses a [CalVer](https://calver.org/) versioning scheme with monthly
 
 ## Unreleased
 
+### Breaking changes
+- `airo-camera-toolkit`: `Resize` now resizes with Pillow's bicubic interpolation instead of OpenCV's bilinear interpolation, which matches `airo-dataset-tools` and gives better quality when downscaling, but is roughly 10x slower (FullHD to 320x240). Use the new `FastResize` for the previous behavior, e.g. in real-time visualization.
+
+### Added
+- `airo-camera-toolkit`: Added `FastResize`, an OpenCV-based alternative to `Resize` that is at least 10x faster, for real-time visualization.
+
 ## 2026.10.1
 
 Released: 2026-10-12
 
 ### Breaking changes
-- `airo-camera-toolkit`: `Resize` now resizes with Pillow's bicubic interpolation instead of OpenCV's bilinear interpolation, which matches `airo-dataset-tools` and gives better quality when downscaling, but is roughly 10x slower (FullHD to 320x240). Use the new `FastResize` for the previous behavior, e.g. in real-time visualization.
 - All packages: dropped Python 3.10 support as it has reached end of life status with the release of Python 3.15. airo-mono now requires Python 3.11 or 3.12. Newer versions may work but are not yet supported, because of some dependencies (like ur-rtde) not supporting them either. If you need Python 3.10 for your project, you can pin airo-mono dependencies to `2026.10.0`, e.g., `airo-robots<=2026.10.0`.
 
 ## 2026.10.0
@@ -20,7 +25,6 @@ Released: 2026-10-12
 Released: 2026-10-06
 
 ### Added
-- `airo-camera-toolkit`: Added `FastResize`, an OpenCV-based alternative to `Resize` that is at least 10x faster, for real-time visualization.
 - `airo-camera-toolkit`: Added `Luxonis`, an `RGBDCamera` implementation for Luxonis OAK-D stereo cameras using `depthai` v3, with on-device depth aligned to the color image and a host-side colored point cloud. It is supported by `discover_camera` and the `--camera_brand luxonis` CLI option (e.g. for hand-eye calibration), and installed with `pip install "airo-camera-toolkit[luxonis]"`. See [luxonis_installation.md](airo-camera-toolkit/airo_camera_toolkit/cameras/luxonis/luxonis_installation.md).
 - `airo-robots`: Added `HalberdBLEGripper`, a `ParallelPositionGripper` implementation for grippers built on the Dwengo Halberd (nRF52840) board running the `HalberdGripper` firmware library, controlled over Bluetooth Low Energy with the Airo Gripper Protocol. Also added `GenericHalberdGripper` for exotic (multi-axis) gripper designs. Firmware-declared sensor channels (force, pressure, ...) are streamed over a dedicated characteristic and exposed via `sensors`/`sensor_values`/`get_sensor(name)`. BLE support is installed with `pip install "airo-robots[halberd]"`. Grippers are identified by their user-assigned name and connecting fails loudly when multiple grippers share a name. See [halberd_ble.md](airo-robots/airo_robots/grippers/hardware/halberd_ble.md).
 
