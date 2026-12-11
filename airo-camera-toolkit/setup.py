@@ -20,6 +20,7 @@ setuptools.setup(
         "click",
         "open3d",
         "loguru",
+        "Pillow",
         "airo-ipc>=0.1.0",
         "airo-typing>=2026.1.0",
         "airo-spatial-algebra>=2026.1.0",

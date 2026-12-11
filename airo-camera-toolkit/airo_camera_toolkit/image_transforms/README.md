@@ -6,7 +6,8 @@ We also provide functionality to reverse transfrom the coordinates of the detect
 
 Implemented transforms:
 * [`Crop`](image_transforms/crop.py)
-* [`Resize`](image_transforms/resize.py)
+* [`Resize`](image_transforms/resize.py): Pillow bicubic, best quality when downscaling
+* [`FastResize`](image_transforms/resize.py): OpenCV bilinear, at least 10x faster, for real-time visualization
 * [`Rotation90`](image_transforms/rotation.py)
 * [`ComposedTransform`](image_transforms/composed_transform.py)
 
