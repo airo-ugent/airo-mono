@@ -7,6 +7,20 @@ This project uses a [CalVer](https://calver.org/) versioning scheme with monthly
 
 ## Unreleased
 
+### Breaking changes
+- `airo-camera-toolkit`: the `shared_memory_namespace` argument of the `multiprocess` publishers, receivers, recorder and loggers is renamed to `namespace`, and their key expressions now live below it (`<namespace>/frame`, `<namespace>/metadata`, `<namespace>/pointcloud`, ...), so that `<namespace>/**` selects one camera.
+- `airo-camera-toolkit`: the `multiprocess` module now uses [Eclipse Zenoh](https://zenoh.io/) instead of `airo-ipc`/CycloneDDS. `eclipse-zenoh>=1.7.0` is installed as a dependency, `airo-ipc` is no longer required, and the wire format changed, so publishers and receivers must both be updated.
+- `airo-camera-toolkit`: the `multiprocess` module's Zenoh sessions now stay on the local host. To publish and receive on different machines, run a Zenoh router and pass `ZenohOptions(router_endpoint="tcp/192.168.0.10:7447")` as `zenoh_options` to both the publishers and the receivers. The Zenoh shared memory transport is opt-in through `ZenohOptions(shm=True)`, because it needs a large enough `ulimit -l`; without it, frames are copied.
+- `airo-camera-toolkit`: the `multiprocess` module's receivers now return read-only numpy arrays that view directly into the received payload instead of copies. This cuts the end-to-end latency of a FullHD RGBD frame from ~10.4 ms to ~6.6 ms, but code that writes into a retrieved image or depth map in place (e.g. `cv2.rectangle`) must now `.copy()` it first.
+
+### Added
+- `airo-camera-toolkit`: multiprocess camera receivers gained `reconnect()`, which connects to the publisher again and re-reads its resolution and fps, so a long-lived receiver survives a publisher restart (including one at a different resolution). `grab_images()` is now bounded by the receiver's `timeout` as well -- it previously blocked forever when the publisher stopped, restarted or became unreachable, since only the first message was bounded. See the [multiprocess README](airo-camera-toolkit/airo_camera_toolkit/cameras/multiprocess/README.md#surviving-a-publisher-restart).
+- `airo-camera-toolkit`: multiprocess frame publishing now validates each field's dtype and shape against the frame buffer template, and deserialization rejects payloads of unexpected length, instead of silently producing corrupted frames.
+- `airo-camera-toolkit`: multiprocess camera receivers gained a `stop()` method (and context manager support) to release their Zenoh session and subscribers.
+
+### Fixed
+- `airo-camera-toolkit`: importing `Zed` no longer fails with ZED SDK 5, where `sl.SPATIAL_MAPPING_RESOLUTION` and `sl.SPATIAL_MAPPING_RANGE` are named `sl.MAPPING_RESOLUTION` and `sl.MAPPING_RANGE`.
+
 ## 2026.12.0
 
 Released: 2026-12-01

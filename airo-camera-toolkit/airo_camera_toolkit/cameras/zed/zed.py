@@ -224,8 +224,8 @@ class Zed(StereoRGBDCamera):
         It also provides class-level aliases for commonly used mapping resolutions and ranges.
 
         Instance Attributes:
-            mapping_resolution (sl.SPATIAL_MAPPING_RESOLUTION): Selected mapping resolution. Defaults to MAPPING_RESOLUTION_MEDIUM.
-            mapping_range (sl.SPATIAL_MAPPING_RANGE): Selected mapping range. Defaults to MAPPING_RANGE_SHORT.
+            mapping_resolution (sl.MAPPING_RESOLUTION): Selected mapping resolution. Defaults to MAPPING_RESOLUTION_MEDIUM.
+            mapping_range (sl.MAPPING_RANGE): Selected mapping range. Defaults to MAPPING_RANGE_SHORT.
             max_memory_usage (int): The maximum CPU memory (in MB) allocated for the meshing process. Defaults to 2048.
             chunk_only (bool): Whether to only use chunks for mapping. Defaults to False.
 
@@ -254,8 +254,8 @@ class Zed(StereoRGBDCamera):
 
         # ---------------- Instance attributes and methods ----------------
 
-        mapping_resolution: sl.SPATIAL_MAPPING_RESOLUTION = MAPPING_RESOLUTION_MEDIUM
-        mapping_range: sl.SPATIAL_MAPPING_RANGE = MAPPING_RANGE_SHORT
+        mapping_resolution: sl.MAPPING_RESOLUTION = MAPPING_RESOLUTION_MEDIUM
+        mapping_range: sl.MAPPING_RANGE = MAPPING_RANGE_SHORT
         max_memory_usage: int = 2048
         chunk_only: bool = False
 
@@ -604,7 +604,7 @@ class Zed(StereoRGBDCamera):
 
         # We use cv2.cvtColor because, unlike a slice (point_cloud_XYZ_[..., :3]), it returns a contiguous array.
         # Downstream code can avoid a copy/explicitly making the array contiguous if it is contiguous.
-        # For example, in shared memory transport with airo-ipc, non-contiguous arrays incur a cost.
+        # For example, in Zenoh's shared memory transport, non-contiguous arrays incur an extra copy cost.
         # See also: https://github.com/airo-ugent/airo-mono/issues/177 for discussion and benchmarks.
         positions = cv2.cvtColor(point_cloud_XYZ_, cv2.COLOR_BGRA2BGR).reshape(-1, 3)
         colors = self.retrieve_rgb_image_as_int().reshape(-1, 3)
