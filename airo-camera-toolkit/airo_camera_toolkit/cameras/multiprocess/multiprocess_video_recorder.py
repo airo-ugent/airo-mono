@@ -6,22 +6,35 @@ from multiprocessing.context import SpawnProcess
 
 import cv2
 from airo_camera_toolkit.cameras.multiprocess.multiprocess_rgb_camera import MultiprocessRGBReceiver
+from airo_camera_toolkit.cameras.multiprocess.zenoh_session import ZenohOptions
 from airo_camera_toolkit.image_transforms.image_transform import ImageTransform
 from loguru import logger
 
 
 class MultiprocessVideoRecorder(SpawnProcess):
+    """Records the frames of a :class:`MultiprocessRGBPublisher` to a video file, from its own process.
+
+    Args:
+        namespace: Name of the camera, the ``namespace`` of its publisher.
+        video_path: Where to save the video. By default, a time-stamped file in ``output/``.
+        image_transform: Transform to apply to every image before it is recorded.
+        fill_missing_frames: Whether to repeat the previous image for every frame that was missed.
+        zenoh_options: How to connect to the publisher, which must use the same options.
+    """
+
     def __init__(
         self,
-        shared_memory_namespace: str,
+        namespace: str,
         video_path: str | None = None,
         image_transform: ImageTransform | None = None,
         fill_missing_frames: bool = True,
+        zenoh_options: ZenohOptions = ZenohOptions(),
     ):
         super().__init__(daemon=True)
 
-        self._shared_memory_namespace = shared_memory_namespace
+        self._namespace = namespace
         self._image_transform = image_transform
+        self._zenoh_options = zenoh_options
         self.recording_finished_event = multiprocessing.get_context("spawn").Event()
         self.shutdown_event = multiprocessing.get_context("spawn").Event()
         self.fill_missing_frames = fill_missing_frames
@@ -41,72 +54,65 @@ class MultiprocessVideoRecorder(SpawnProcess):
         """main loop of the process, runs until the process is terminated"""
         import ffmpegcv  # type: ignore
 
-        receiver = MultiprocessRGBReceiver(self._shared_memory_namespace)
-        camera_fps = receiver.fps
-        camera_period = 1 / camera_fps
+        with MultiprocessRGBReceiver(self._namespace, zenoh_options=self._zenoh_options) as receiver:
+            camera_fps = receiver.fps
+            camera_period = 1 / camera_fps
 
-        video_writer = ffmpegcv.VideoWriter(self._video_path, "hevc", camera_fps)
+            video_writer = ffmpegcv.VideoWriter(self._video_path, "hevc", camera_fps)
 
-        logger.info(f"Recording video to {self._video_path}")
+            logger.info(f"Recording video to {self._video_path}")
 
-        receiver.grab_images()
-        image_previous = receiver.retrieve_rgb_image_as_int()
-        timestamp_prev_frame = receiver.get_current_timestamp()
-        n_consecutive_frames_dropped = 0
-
-        while not self.shutdown_event.is_set():
             receiver.grab_images()
-            timestamp_receiver = receiver.get_current_timestamp()
+            image_previous = receiver.retrieve_rgb_image_as_int()
+            timestamp_prev_frame = receiver.get_current_timestamp()
+            n_consecutive_frames_dropped = 0
 
-            if timestamp_receiver <= timestamp_prev_frame:
-                time.sleep(0.00001)  # Prevent busy waiting
-                continue
+            while not self.shutdown_event.is_set():
+                receiver.grab_images()
+                timestamp_receiver = receiver.get_current_timestamp()
+                image_rgb_new = receiver.retrieve_rgb_image_as_int()
 
-            # New frame arrived
-            image_rgb_new = receiver.retrieve_rgb_image_as_int()
+                timestamp_difference = timestamp_receiver - timestamp_prev_frame
+                missed_frames = int(timestamp_difference / camera_period) - 1
 
-            timestamp_difference = timestamp_receiver - timestamp_prev_frame
-            missed_frames = int(timestamp_difference / camera_period) - 1
+                if missed_frames > 0:
+                    logger.warning(
+                        f"Missed {missed_frames} frames (fill_missing_frames = {self.fill_missing_frames})."
+                    )
 
-            if missed_frames > 0:
-                logger.warning(f"Missed {missed_frames} frames (fill_missing_frames = {self.fill_missing_frames}).")
+                    if self.fill_missing_frames:
+                        image_fill = cv2.cvtColor(image_previous, cv2.COLOR_RGB2BGR)
+                        for _ in range(missed_frames):
+                            video_writer.write(image_fill)
+                            n_consecutive_frames_dropped += 1
 
-                if self.fill_missing_frames:
-                    image_fill = cv2.cvtColor(image_previous, cv2.COLOR_RGB2BGR)
-                    for _ in range(missed_frames):
-                        video_writer.write(image_fill)
-                        n_consecutive_frames_dropped += 1
+                timestamp_prev_frame = timestamp_receiver
+                image_previous = image_rgb_new
 
-            timestamp_prev_frame = timestamp_receiver
-            image_previous = image_rgb_new
+                image = cv2.cvtColor(image_rgb_new, cv2.COLOR_RGB2BGR)
 
-            image = cv2.cvtColor(image_rgb_new, cv2.COLOR_RGB2BGR)
+                # Known bug: vertical images still give horizontal videos
+                if self._image_transform is not None:
+                    image = self._image_transform.transform_image(image)
 
-            # Known bug: vertical images still give horizontal videos
-            if self._image_transform is not None:
-                image = self._image_transform.transform_image(image)
+                video_writer.write(image)
 
-            video_writer.write(image)
-
-        logger.info("Video recorder has detected shutdown event. Releasing video_writer.")
-        video_writer.release()
-        logger.info(f"Video saved to {self._video_path}")
-        self.recording_finished_event.set()
+            logger.info("Video recorder has detected shutdown event. Releasing video_writer.")
+            video_writer.release()
+            logger.info(f"Video saved to {self._video_path}")
+            self.recording_finished_event.set()
 
     def stop(self) -> None:
         self.shutdown_event.set()
         wait_time = 10
         logger.info("Set video recording shutdown event, waiting...")
-        for i in range(1):
-            successfully_stopped = self.recording_finished_event.wait(timeout=wait_time)
-            if successfully_stopped:
-                logger.success("Video recording stopped successfully.")
-                return
-            else:
-                self.shutdown_event.set()
-                logger.warning(f"Video recording did not stop within {(i + 1) * wait_time:.2f} seconds.")
+        successfully_stopped = self.recording_finished_event.wait(timeout=wait_time)
+        if successfully_stopped:
+            logger.success("Video recording stopped successfully.")
+            return
         logger.error(
-            "Video recording did not stop, end of video might be lost/corrupted. This seems to happen when RAM is full."
+            f"Video recording did not stop within {wait_time:.2f} seconds, end of video might be "
+            "lost/corrupted. This seems to happen when RAM is full."
         )
 
 

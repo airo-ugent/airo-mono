@@ -1,44 +1,240 @@
-"""Data structures for frame buffers sent over shared memory."""
+"""Data structures for frame buffers used with Zenoh.
 
+A frame buffer is a dataclass whose fields are all numpy arrays. Its wire format is the bare
+concatenation of the fields' bytes in declaration order; a :class:`FrameLayout` describes that
+format (each field's dtype and shape) without allocating any arrays.
+"""
+
+import dataclasses
+import json
 from dataclasses import dataclass
-from typing import Any
+from functools import cached_property
+from typing import Annotated, Any, Generic, Self, TypeVar, get_args, get_type_hints
 
 import numpy as np
-from airo_ipc.cyclone_shm.idl_shared_memory.base_idl import BaseIdl
+from numpy.typing import DTypeLike
+
+Frame = TypeVar("Frame")
 
 
-@dataclass
-class FpsIdl(BaseIdl):
-    """This struct, sent over shared memory, contains the FPS of the camera."""
+@dataclass(frozen=True)
+class Spec:
+    """The dtype and shape of a frame buffer field, attached to its annotation with :data:`typing.Annotated`.
 
-    fps: np.ndarray
+    A shape entry is either a size or the name of a dimension (such as ``"width"``) that is given
+    when the layout is built, so that a layout can depend on the camera's resolution.
+    """
+
+    dtype: DTypeLike
+    shape: tuple[int | str, ...]
+
+
+def _spec_of(frame_type: type, name: str, hints: dict[str, Any]) -> Spec:
+    """The :class:`Spec` in the annotation of field *name* of *frame_type*."""
+    for meta in get_args(hints[name])[1:]:
+        if isinstance(meta, Spec):
+            return meta
+    raise TypeError(
+        f"Field '{name}' of {frame_type.__name__} must be annotated with Annotated[np.ndarray, Spec(...)]."
+    )
+
+
+@dataclass(frozen=True)
+class FieldLayout:
+    """The dtype and shape of a single frame buffer field."""
+
+    name: str
+    dtype: np.dtype
+    shape: tuple[int, ...]
+
+    @property
+    def nbytes(self) -> int:
+        """Size of the field in bytes."""
+        return int(np.prod(self.shape, dtype=np.int64)) * self.dtype.itemsize
+
+
+@dataclass(frozen=True)
+class FrameLayout(Generic[Frame]):
+    """The wire format of a frame buffer dataclass: its fields' dtypes and shapes, in declaration order."""
+
+    frame_type: type[Frame]
+    fields: tuple[FieldLayout, ...]
 
     @staticmethod
-    def template() -> Any:
-        """Construct a new FpsIdl with shared memory backed arrays."""
-        return FpsIdl(fps=np.empty((1,), dtype=np.float64))
+    def of(frame_type: type[Frame], **dims: int) -> "FrameLayout[Frame]":
+        """Build the layout of *frame_type* from the :class:`Spec` of each of its fields.
+
+        Args:
+            frame_type: A frame buffer dataclass whose fields are all annotated with a :class:`Spec`.
+            **dims: The size of every named dimension used in the specs.
+
+        Raises:
+            TypeError: If a field has no :class:`Spec`, or a spec uses a dimension missing from *dims*.
+        """
+        hints = get_type_hints(frame_type, include_extras=True)
+        fields = []
+        for field in dataclasses.fields(frame_type):  # type: ignore[arg-type]
+            spec = _spec_of(frame_type, field.name, hints)
+            try:
+                shape = tuple(dims[size] if isinstance(size, str) else size for size in spec.shape)
+            except KeyError as e:
+                raise TypeError(f"Field '{field.name}' of {frame_type.__name__} needs dimension {e}.") from None
+            fields.append(FieldLayout(field.name, np.dtype(spec.dtype), shape))
+        return FrameLayout(frame_type, tuple(fields))
+
+    @cached_property
+    def _spans(self) -> tuple[tuple[FieldLayout, int, int], ...]:
+        """``(field, start, end)`` byte range of every field in a serialized frame."""
+        spans = []
+        offset = 0
+        for field in self.fields:
+            spans.append((field, offset, offset + field.nbytes))
+            offset += field.nbytes
+        return tuple(spans)
+
+    @property
+    def nbytes(self) -> int:
+        """Size of a serialized frame in bytes."""
+        return self._spans[-1][2] if self._spans else 0
+
+    def describe(self) -> list[list[Any]]:
+        """A JSON-serializable ``[[name, dtype, shape], ...]`` description of the wire format."""
+        return [[field.name, field.dtype.str, list(field.shape)] for field in self.fields]
+
+    def validate(self, frame: Any) -> None:
+        """Check that *frame* matches this layout, because a field of another size shifts all fields after it.
+
+        Raises:
+            TypeError: If *frame* is not of this layout's frame type, or if a field is not a numpy array.
+            ValueError: If a field's dtype or shape differs from the layout.
+        """
+        if type(frame) is not self.frame_type:
+            raise TypeError(f"Expected a {self.frame_type.__name__} instance, but got {type(frame).__name__}.")
+        for field in self.fields:
+            arr = getattr(frame, field.name)
+            if not isinstance(arr, np.ndarray):
+                raise TypeError(f"Field '{field.name}' must be a numpy array, but is {type(arr).__name__}.")
+            if arr.dtype != field.dtype:
+                raise ValueError(
+                    f"Field '{field.name}' has dtype {arr.dtype}, but the wire format expects {field.dtype}."
+                )
+            if arr.shape != field.shape:
+                raise ValueError(
+                    f"Field '{field.name}' has shape {arr.shape}, but the wire format expects {field.shape}."
+                )
+
+    def write_into(self, frame: Frame, buf: Any) -> None:
+        """Copy every field of a validated *frame* into *buf*, which is ``nbytes`` long.
+
+        Args:
+            frame: A frame that passed :meth:`validate`.
+            buf: A buffer that supports slice assignment of ``bytes``.
+        """
+        for field, start, end in self._spans:
+            arr = getattr(frame, field.name)
+            if isinstance(buf, (memoryview, bytearray)) and arr.flags.c_contiguous:
+                buf[start:end] = memoryview(arr).cast("B")
+            else:
+                # Zenoh's SHM buffers only accept bytes (as slice assignment), and so do non-contiguous arrays.
+                buf[start:end] = arr.tobytes()
+
+    def deserialize(self, data: bytes) -> Frame:
+        """Deserialize the bytes of a serialized frame.
+
+        The arrays of the returned frame are read-only views into *data*: call ``.copy()`` to modify one.
+
+        Raises:
+            ValueError: If *data* does not have exactly :attr:`nbytes` bytes.
+        """
+        if len(data) != self.nbytes:
+            raise ValueError(
+                f"Cannot deserialize a {self.frame_type.__name__}: got {len(data)} bytes, "
+                f"but its field layout describes {self.nbytes} bytes. "
+                "Publisher and receiver disagree on the wire format."
+            )
+
+        kwargs: dict[str, np.ndarray] = {}
+        for field, start, end in self._spans:
+            # frombuffer views into data instead of copying it, and keeps it alive. The view is read-only because bytes is.
+            count = (end - start) // field.dtype.itemsize
+            kwargs[field.name] = np.frombuffer(data, dtype=field.dtype, count=count, offset=start).reshape(field.shape)
+        return self.frame_type(**kwargs)
 
 
-@dataclass
-class ResolutionIdl(BaseIdl):
-    """This struct, sent over shared memory, contains the resolution of the camera."""
+@dataclass(frozen=True)
+class PublisherMetadata:
+    """What a publisher announces about itself: the camera's resolution and fps, and the wire format of every
+    key expression it publishes on, so that a receiver configured differently fails with a clear error."""
 
-    resolution: np.ndarray
+    resolution: tuple[int, int]
+    fps: float
+    # Key expression -> FrameLayout.describe() of the frames published on it.
+    streams: dict[str, list[list[Any]]]
+
+    def to_json(self) -> str:
+        """Serialize to a JSON string, for :meth:`from_json`."""
+        return json.dumps(dataclasses.asdict(self))
 
     @staticmethod
-    def template() -> Any:
-        """Construct a new ResolutionIdl with shared memory backed arrays."""
-        return ResolutionIdl(resolution=np.empty((2,), dtype=np.int32))
+    def from_json(data: str) -> "PublisherMetadata":
+        """Deserialize the output of :meth:`to_json`."""
+        fields = json.loads(data)
+        return PublisherMetadata(
+            resolution=(int(fields["resolution"][0]), int(fields["resolution"][1])),
+            fps=float(fields["fps"]),
+            streams=fields["streams"],
+        )
+
+    def check_stream(self, key_expr: str, layout: FrameLayout[Any]) -> None:
+        """Check that the publisher writes frames with *layout* to *key_expr*.
+
+        Raises:
+            ValueError: If the publisher does not publish on *key_expr*, or with a different layout.
+        """
+        hint = "Make sure the receiver is created with options (e.g. enable_pointcloud) the publisher supports."
+        if key_expr not in self.streams:
+            raise ValueError(
+                f"The publisher does not publish '{key_expr}' (it publishes {sorted(self.streams)}). {hint}"
+            )
+        published = self.streams[key_expr]
+        expected = layout.describe()
+        if published != expected:
+            raise ValueError(
+                f"The publisher writes a different wire format to '{key_expr}' than this receiver expects.\n"
+                f"  Published: {_format_description(published)}\n"
+                f"  Expected:  {_format_description(expected)}\n"
+                f"{hint}"
+            )
+
+
+def _format_description(description: list[list[Any]]) -> str:
+    """A one-line, human-readable form of :meth:`FrameLayout.describe`."""
+    return ", ".join(f"{name}: {dtype}{tuple(shape)}" for name, dtype, shape in description)
+
+
+_Header = Annotated[np.ndarray, Spec(np.uint64, (1,))]
+_Timestamp = Annotated[np.ndarray, Spec(np.float64, (1,))]
+_ColorImage = Annotated[np.ndarray, Spec(np.uint8, ("height", "width", 3))]
+_Matrix3 = Annotated[np.ndarray, Spec(np.float64, (3, 3))]
+_Matrix4 = Annotated[np.ndarray, Spec(np.float64, (4, 4))]
 
 
 @dataclass
-class BaseFrameBuffer(BaseIdl):
+class BaseFrameBuffer:
     """Base frame buffer containing timestamp and frame ID for synchronization."""
 
     # Frame ID for synchronization (monotonically increasing)
-    frame_id: np.ndarray
+    frame_id: _Header
     # Timestamp when the frame was captured (seconds since epoch)
-    frame_timestamp: np.ndarray
+    frame_timestamp: _Timestamp
+
+    @staticmethod
+    def header(frame_id: int, frame_timestamp: float) -> dict[str, np.ndarray]:
+        """The ``frame_id`` and ``frame_timestamp`` fields shared by every frame buffer, as keyword arguments."""
+        return {
+            "frame_id": np.array([frame_id], dtype=np.uint64),
+            "frame_timestamp": np.array([frame_timestamp], dtype=np.float64),
+        }
 
 
 @dataclass
@@ -46,19 +242,14 @@ class RGBFrameBuffer(BaseFrameBuffer):
     """Frame buffer containing RGB image data and camera intrinsics."""
 
     # Color image data (height x width x channels)
-    rgb: np.ndarray
+    rgb: _ColorImage
     # Intrinsic camera parameters (camera matrix)
-    intrinsics: np.ndarray
+    intrinsics: _Matrix3
 
-    @staticmethod
-    def template(width: int, height: int) -> Any:
-        """Construct a new RGBFrameBuffer with shared memory backed arrays."""
-        return RGBFrameBuffer(
-            frame_id=np.empty((1,), dtype=np.uint64),
-            frame_timestamp=np.empty((1,), dtype=np.float64),
-            rgb=np.empty((height, width, 3), dtype=np.uint8),
-            intrinsics=np.empty((3, 3), dtype=np.float64),
-        )
+    @classmethod
+    def layout(cls, width: int, height: int) -> FrameLayout[Self]:
+        """The wire format of this frame buffer for images of the given resolution."""
+        return FrameLayout.of(cls, width=width, height=height)
 
 
 @dataclass
@@ -66,48 +257,9 @@ class RGBDFrameBuffer(RGBFrameBuffer):
     """Frame buffer containing RGB-D data (color + depth)."""
 
     # Depth image data (height x width)
-    depth_image: np.ndarray
+    depth_image: _ColorImage
     # Depth map (height x width)
-    depth: np.ndarray
-
-    @staticmethod
-    def template(width: int, height: int) -> Any:
-        """Construct a new RGBDFrameBuffer with shared memory backed arrays."""
-        return RGBDFrameBuffer(
-            frame_id=np.empty((1,), dtype=np.uint64),
-            frame_timestamp=np.empty((1,), dtype=np.float64),
-            rgb=np.empty((height, width, 3), dtype=np.uint8),
-            intrinsics=np.empty((3, 3), dtype=np.float64),
-            depth_image=np.empty((height, width, 3), dtype=np.uint8),
-            depth=np.empty((height, width), dtype=np.float32),
-        )
-
-
-@dataclass
-class RGBDFrameBufferWithPointCloud(RGBDFrameBuffer):
-    """Frame buffer containing RGB-D data along with point cloud data."""
-
-    # Point cloud positions (N x 3)
-    point_cloud_positions: np.ndarray
-    # Point cloud colors (N x 3)
-    point_cloud_colors: np.ndarray
-    # Number of valid points in the point cloud
-    num_valid_points: np.ndarray
-
-    @staticmethod
-    def template(width: int, height: int) -> Any:
-        """Construct a new RGBDFrameBufferWithPointCloud with shared memory backed arrays."""
-        return RGBDFrameBufferWithPointCloud(
-            frame_id=np.empty((1,), dtype=np.uint64),
-            frame_timestamp=np.empty((1,), dtype=np.float64),
-            rgb=np.empty((height, width, 3), dtype=np.uint8),
-            intrinsics=np.empty((3, 3), dtype=np.float64),
-            depth_image=np.empty((height, width, 3), dtype=np.uint8),
-            depth=np.empty((height, width), dtype=np.float32),
-            point_cloud_positions=np.empty((height * width, 3), dtype=np.float32),
-            point_cloud_colors=np.empty((height * width, 3), dtype=np.uint8),
-            num_valid_points=np.empty((1,), dtype=np.int32),
-        )
+    depth: Annotated[np.ndarray, Spec(np.float32, ("height", "width"))]
 
 
 @dataclass
@@ -115,56 +267,11 @@ class StereoRGBDFrameBuffer(RGBDFrameBuffer):
     """Frame buffer containing stereo RGB-D data (left + right cameras)."""
 
     # Right camera RGB image
-    rgb_right: np.ndarray
+    rgb_right: _ColorImage
     # Right camera intrinsics
-    intrinsics_right: np.ndarray
+    intrinsics_right: _Matrix3
     # Pose of right camera in left camera frame
-    pose_right_in_left: np.ndarray
-
-    @staticmethod
-    def template(width: int, height: int) -> Any:
-        """Construct a new StereoRGBDFrameBuffer with shared memory backed arrays."""
-        return StereoRGBDFrameBuffer(
-            frame_id=np.empty((1,), dtype=np.uint64),
-            frame_timestamp=np.empty((1,), dtype=np.float64),
-            rgb=np.empty((height, width, 3), dtype=np.uint8),
-            intrinsics=np.empty((3, 3), dtype=np.float64),
-            depth_image=np.empty((height, width, 3), dtype=np.uint8),
-            depth=np.empty((height, width), dtype=np.float32),
-            rgb_right=np.empty((height, width, 3), dtype=np.uint8),
-            intrinsics_right=np.empty((3, 3), dtype=np.float64),
-            pose_right_in_left=np.empty((4, 4), dtype=np.float64),
-        )
-
-
-@dataclass
-class StereoRGBDFrameBufferWithPointCloud(StereoRGBDFrameBuffer):
-    """Frame buffer containing stereo RGB-D data along with point cloud data."""
-
-    # Point cloud positions (N x 3)
-    point_cloud_positions: np.ndarray
-    # Point cloud colors (N x 3)
-    point_cloud_colors: np.ndarray
-    # Number of valid points in the point cloud
-    num_valid_points: np.ndarray
-
-    @staticmethod
-    def template(width: int, height: int) -> Any:
-        """Construct a new StereoRGBDFrameBufferWithPointCloud with shared memory backed arrays."""
-        return StereoRGBDFrameBufferWithPointCloud(
-            frame_id=np.empty((1,), dtype=np.uint64),
-            frame_timestamp=np.empty((1,), dtype=np.float64),
-            rgb=np.empty((height, width, 3), dtype=np.uint8),
-            intrinsics=np.empty((3, 3), dtype=np.float64),
-            depth_image=np.empty((height, width, 3), dtype=np.uint8),
-            depth=np.empty((height, width), dtype=np.float32),
-            rgb_right=np.empty((height, width, 3), dtype=np.uint8),
-            intrinsics_right=np.empty((3, 3), dtype=np.float64),
-            pose_right_in_left=np.empty((4, 4), dtype=np.float64),
-            point_cloud_positions=np.empty((height * width, 3), dtype=np.float32),
-            point_cloud_colors=np.empty((height * width, 3), dtype=np.uint8),
-            num_valid_points=np.empty((1,), dtype=np.int32),
-        )
+    pose_right_in_left: _Matrix4
 
 
 @dataclass
@@ -172,79 +279,44 @@ class ZedFrameBuffer(StereoRGBDFrameBuffer):
     """Frame buffer containing Zed camera data including camera pose."""
 
     # Camera pose in world coordinates
-    camera_pose: np.ndarray
-
-    @staticmethod
-    def template(width: int, height: int) -> Any:
-        """Construct a new ZedFrameBuffer with shared memory backed arrays."""
-        return ZedFrameBuffer(
-            frame_id=np.empty((1,), dtype=np.uint64),
-            frame_timestamp=np.empty((1,), dtype=np.float64),
-            rgb=np.empty((height, width, 3), dtype=np.uint8),
-            intrinsics=np.empty((3, 3), dtype=np.float64),
-            depth_image=np.empty((height, width, 3), dtype=np.uint8),
-            depth=np.empty((height, width), dtype=np.float32),
-            rgb_right=np.empty((height, width, 3), dtype=np.uint8),
-            intrinsics_right=np.empty((3, 3), dtype=np.float64),
-            pose_right_in_left=np.empty((4, 4), dtype=np.float64),
-            camera_pose=np.empty((4, 4), dtype=np.float64),
-        )
+    camera_pose: _Matrix4
 
 
 @dataclass
-class PointCloudBuffer(BaseIdl):
-    """Buffer containing point cloud data."""
+class PointCloudFrameBuffer(BaseFrameBuffer):
+    """A camera's point cloud, published next to its frames with the same ``frame_id``.
 
-    # Frame ID for synchronization
-    frame_id: np.ndarray
-    # Timestamp of the point cloud
-    frame_timestamp: np.ndarray
-    # Point cloud positions (height * width x 3)
-    point_cloud_positions: np.ndarray
-    # Point cloud colors (height * width x 3)
-    point_cloud_colors: np.ndarray
-    # Valid point cloud points (scalar), for sparse point clouds
-    point_cloud_valid: np.ndarray
+    It has one point slot per pixel, because point clouds can be sparse.
+    """
 
-    @staticmethod
-    def template(width: int, height: int) -> Any:
-        """Construct a new PointCloudBuffer with shared memory backed arrays."""
-        return PointCloudBuffer(
-            frame_id=np.empty((1,), dtype=np.uint64),
-            frame_timestamp=np.empty((1,), dtype=np.float64),
-            point_cloud_positions=np.empty((height * width, 3), dtype=np.float32),
-            point_cloud_colors=np.empty((height * width, 3), dtype=np.uint8),
-            point_cloud_valid=np.empty((1,), dtype=np.int32),
-        )
+    # Point cloud positions (N x 3); entries past num_valid_points are NaN
+    point_cloud_positions: Annotated[np.ndarray, Spec(np.float32, ("num_points", 3))]
+    # Point cloud colors (N x 3)
+    point_cloud_colors: Annotated[np.ndarray, Spec(np.uint8, ("num_points", 3))]
+    # Number of valid points in the point cloud
+    num_valid_points: Annotated[np.ndarray, Spec(np.int32, (1,))]
+
+    @classmethod
+    def layout(cls, width: int, height: int) -> FrameLayout[Self]:
+        """The wire format of the point cloud of a camera with the given resolution."""
+        return FrameLayout.of(cls, num_points=width * height)
 
 
 @dataclass
-class SpatialMapBuffer(BaseIdl):
+class SpatialMapBuffer(BaseFrameBuffer):
     """Buffer containing spatial map data from Zed camera."""
 
-    # Frame ID for synchronization
-    frame_id: np.ndarray
-    # Timestamp of the spatial map
-    frame_timestamp: np.ndarray
     # Amount of chunks in the spatial map
-    num_chunks: np.ndarray
+    num_chunks: Annotated[np.ndarray, Spec(np.int32, (1,))]
     # Array indicating which chunks have been updated
-    chunks_updated: np.ndarray
+    chunks_updated: Annotated[np.ndarray, Spec(np.bool_, ("max_chunks",))]
     # Size of each chunk (number of points)
-    chunk_sizes: np.ndarray
+    chunk_sizes: Annotated[np.ndarray, Spec(np.int32, ("max_chunks",))]
     # Arrays of concatenated chunk data (point positions and colors)
-    point_positions: np.ndarray
-    point_colors: np.ndarray
+    point_positions: Annotated[np.ndarray, Spec(np.float32, ("max_points", 3))]
+    point_colors: Annotated[np.ndarray, Spec(np.uint8, ("max_points", 3))]
 
-    @staticmethod
-    def template(max_chunks: int, max_points: int) -> Any:
-        """Construct a new SpatialMapBuffer with shared memory backed arrays."""
-        return SpatialMapBuffer(
-            frame_id=np.empty((1,), dtype=np.uint64),
-            frame_timestamp=np.empty((1,), dtype=np.float64),
-            num_chunks=np.empty((1,), dtype=np.int32),
-            chunks_updated=np.empty((max_chunks,), dtype=np.bool_),
-            chunk_sizes=np.empty((max_chunks,), dtype=np.int32),
-            point_positions=np.empty((max_points, 3), dtype=np.float32),
-            point_colors=np.empty((max_points, 3), dtype=np.uint8),
-        )
+    @classmethod
+    def layout(cls, max_chunks: int, max_points: int) -> FrameLayout[Self]:
+        """The wire format of a spatial map of at most *max_chunks* chunks and *max_points* points."""
+        return FrameLayout.of(cls, max_chunks=max_chunks, max_points=max_points)
