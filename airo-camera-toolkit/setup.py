@@ -20,6 +20,7 @@ setuptools.setup(
         "click",
         "open3d",
         "loguru",
+        "Pillow",
         # >=1.7.0 for the zenoh.shm API (ShmProvider.default_backend, GarbageCollect) used by the multiprocess module
         "eclipse-zenoh>=1.7.0",
         "airo-typing>=2026.1.0",
