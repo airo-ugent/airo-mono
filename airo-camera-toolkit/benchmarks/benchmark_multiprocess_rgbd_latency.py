@@ -27,8 +27,13 @@ Usage::
 Optional arguments::
 
     --duration   How many seconds to run (default: 10)
-    --namespace  Zenoh key-expression namespace (default: bench_rgbd)
-    --fps        Target publisher FPS (default: 60)
+    --namespace  Namespace of the camera (default: bench_rgbd_<random>, so that runs cannot disturb each other)
+    --fps        Target publisher FPS (default: 60 for the mock camera, 30 for the ZED)
+    --shm        Use the Zenoh shared memory transport
+    --camera     "mock" (default) or "zed", a connected ZED camera at FullHD with the NEURAL_LIGHT depth mode
+
+With a real camera, the publisher takes the timestamp right after ``grab_images()`` and then retrieves
+the images, so the latency also contains the time of those ``retrieve_*`` calls.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ import argparse
 import multiprocessing
 import queue
 import time
+import uuid
 
 import numpy as np
 from airo_camera_toolkit.cameras.multiprocess.frame_data import RGBDFrameBuffer
@@ -116,7 +122,9 @@ def _receiver_worker(
     namespace: str, duration: float, result_queue: multiprocessing.Queue, zenoh_options: ZenohOptions
 ) -> None:
     """Runs in its own subprocess: connects receiver, collects latency samples."""
-    receiver = MultiprocessRGBDReceiver(namespace, enable_pointcloud=False, zenoh_options=zenoh_options)
+    # No timeout: a ZED optimizes its neural depth model for minutes the first time. The parent
+    # notices when the publisher dies, so this cannot hang.
+    receiver = MultiprocessRGBDReceiver(namespace, enable_pointcloud=False, timeout=None, zenoh_options=zenoh_options)
 
     latencies_ms = []
     t_start = time.time()
@@ -157,7 +165,7 @@ def _wait_for_result(
                     ) from None
 
 
-def run_benchmark(duration: float, namespace: str, fps: float, shm: bool) -> None:
+def run_benchmark(duration: float, namespace: str, fps: float, shm: bool, camera: str = "mock") -> None:
     zenoh_options = ZenohOptions(shm=shm)
     multiprocessing.set_start_method("spawn", force=True)
 
@@ -166,6 +174,8 @@ def run_benchmark(duration: float, namespace: str, fps: float, shm: bool) -> Non
     print(f"\n{'─' * 60}")
     print("  Multiprocess RGBD Latency Benchmark")
     print(f"{'─' * 60}")
+    print(f"  Camera       : {camera}")
+    print(f"  Transport    : {'shared memory' if shm else 'copy'}")
     print(f"  Resolution   : {W} × {H}")
     print(f"  Target FPS   : {fps:.0f}")
     print(f"  Frame size   : {frame_size_mb:.1f} MB")
@@ -173,9 +183,23 @@ def run_benchmark(duration: float, namespace: str, fps: float, shm: bool) -> Non
     print(f"  Duration     : {duration:.0f} s")
     print(f"{'─' * 60}\n")
 
+    camera_cls: type
+    if camera == "zed":
+        from airo_camera_toolkit.cameras.zed.zed import Zed
+
+        camera_cls = Zed
+        camera_kwargs = {
+            "resolution": RESOLUTION,
+            "fps": int(fps),
+            "depth_mode": Zed.InitParams.NEURAL_LIGHT_DEPTH_MODE,
+        }
+    else:
+        camera_cls = MockFullHDRGBDCamera
+        camera_kwargs = {"fps": fps}
+
     publisher = MultiprocessRGBDPublisher(
-        camera_cls=MockFullHDRGBDCamera,
-        camera_kwargs={"fps": fps},
+        camera_cls=camera_cls,
+        camera_kwargs=camera_kwargs,
         namespace=namespace,
         enable_pointcloud=False,
         zenoh_options=zenoh_options,
@@ -228,10 +252,21 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--duration", type=float, default=10.0, help="Benchmark duration in seconds (default: 10)")
     parser.add_argument(
-        "--namespace", type=str, default="bench_rgbd", help="Zenoh key-expression namespace (default: bench_rgbd)"
+        "--namespace",
+        type=str,
+        default=None,
+        help="Namespace of the camera (default: bench_rgbd_<random>, so that runs cannot disturb each other)",
     )
-    parser.add_argument("--fps", type=float, default=60.0, help="Target publisher FPS (default: 60)")
+    parser.add_argument("--fps", type=float, default=None, help="Target publisher FPS (default: 60 mock, 30 ZED)")
     parser.add_argument("--shm", action="store_true", help="Use the Zenoh shared memory transport")
+    parser.add_argument("--camera", choices=["mock", "zed"], default="mock", help="Camera to publish (default: mock)")
     args = parser.parse_args()
 
-    run_benchmark(duration=args.duration, namespace=args.namespace, fps=args.fps, shm=args.shm)
+    default_fps = 30.0 if args.camera == "zed" else 60.0
+    run_benchmark(
+        duration=args.duration,
+        namespace=args.namespace or f"bench_rgbd_{uuid.uuid4().hex[:8]}",
+        fps=args.fps or default_fps,
+        shm=args.shm,
+        camera=args.camera,
+    )
