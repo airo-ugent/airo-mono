@@ -89,11 +89,11 @@ class Resize(_ResizeBase):
     def transform_image(self, image: HWCImageType) -> HWCImageType:
         size = (self.w, self.h)
         if image.dtype == np.uint8 and image.shape[-1] != 1:
-            return np.asarray(Image.fromarray(image).resize(size, Image.Resampling.BICUBIC))
+            return np.array(Image.fromarray(image).resize(size, Image.Resampling.BICUBIC))
 
         channels = [image] if image.ndim == 2 else [image[..., c] for c in range(image.shape[2])]
         resized = [
-            np.asarray(Image.fromarray(channel.astype(np.float32), mode="F").resize(size, Image.Resampling.BICUBIC))
+            np.array(Image.fromarray(channel.astype(np.float32), mode="F").resize(size, Image.Resampling.BICUBIC))
             for channel in channels
         ]
         result = resized[0] if image.ndim == 2 else np.stack(resized, axis=-1)
