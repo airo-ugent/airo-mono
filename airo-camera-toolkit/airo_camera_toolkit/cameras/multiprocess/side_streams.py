@@ -44,11 +44,7 @@ class PublisherSideStream(SideStream, ABC, Generic[Frame]):
 
 
 class ReceiverSideStream(SideStream, ABC, Generic[Frame]):
-    """The receiver half of a side stream.
-
-    A stream holds no state of its own: the receiver owns the reader of the stream and keeps the message that
-    :meth:`sync` returned, so a stream object can be used by any receiver.
-    """
+    """The receiver half of a side stream. The receiver owns the reader and keeps the messages."""
 
     # Whether sync() picks the message that belongs to the frame, which may move the frame on. A receiver
     # accepts at most one such stream, because moving the frame on would undo the match of another one.

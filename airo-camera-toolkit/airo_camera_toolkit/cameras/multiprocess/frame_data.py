@@ -62,11 +62,11 @@ class FrameLayout(Generic[Frame]):
 
     @staticmethod
     def of(frame_type: type[Frame], **dims: int) -> "FrameLayout[Frame]":
-        """Build the layout of *frame_type* from the :class:`Spec` annotation of each of its fields.
+        """Build the layout of *frame_type* from the :class:`Spec` of each of its fields.
 
         Args:
             frame_type: A frame buffer dataclass whose fields are all annotated with a :class:`Spec`.
-            **dims: The size of every named dimension used in the specs' shapes.
+            **dims: The size of every named dimension used in the specs.
 
         Raises:
             TypeError: If a field has no :class:`Spec`, or a spec uses a dimension missing from *dims*.
@@ -102,15 +102,10 @@ class FrameLayout(Generic[Frame]):
         return [[field.name, field.dtype.str, list(field.shape)] for field in self.fields]
 
     def validate(self, frame: Any) -> None:
-        """Check that *frame* matches this layout.
-
-        The wire format is a bare concatenation of the field bytes, so a field with an
-        unexpected dtype or shape would silently shift every field after it. This check turns
-        that into an error at the publishing side.
+        """Check that *frame* matches this layout, because a field of another size shifts all fields after it.
 
         Raises:
-            TypeError: If *frame* is not of this layout's frame type, or if a field is not a
-                numpy array.
+            TypeError: If *frame* is not of this layout's frame type, or if a field is not a numpy array.
             ValueError: If a field's dtype or shape differs from the layout.
         """
         if type(frame) is not self.frame_type:
@@ -129,12 +124,11 @@ class FrameLayout(Generic[Frame]):
                 )
 
     def write_into(self, frame: Frame, buf: Any) -> None:
-        """Copy every field of a validated *frame* into *buf* (``nbytes`` long), field by field.
+        """Copy every field of a validated *frame* into *buf*, which is ``nbytes`` long.
 
         Args:
             frame: A frame that passed :meth:`validate`.
-            buf: A writable buffer supporting slice assignment of ``bytes``. A ``memoryview`` or ``bytearray`` is
-                filled straight from the arrays' memory, without a temporary ``bytes`` copy per field.
+            buf: A buffer that supports slice assignment of ``bytes``.
         """
         for field, start, end in self._spans:
             arr = getattr(frame, field.name)
@@ -145,21 +139,12 @@ class FrameLayout(Generic[Frame]):
                 buf[start:end] = arr.tobytes()
 
     def deserialize(self, data: bytes) -> Frame:
-        """Deserialize raw bytes back into a frame buffer dataclass instance.
+        """Deserialize the bytes of a serialized frame.
 
-        The returned arrays are **read-only views** into ``data``.
-        Call ``.copy()`` on a field if you need a writable array, e.g. to draw on a
-        received image in place.
-
-        Args:
-            data: Raw bytes laid out as the concatenation of the fields in declaration order.
-
-        Returns:
-            A new dataclass instance whose numpy arrays are read-only views into ``data``.
+        The arrays of the returned frame are read-only views into *data*: call ``.copy()`` to modify one.
 
         Raises:
-            ValueError: If ``data`` does not have exactly :attr:`nbytes` bytes. Silently
-                accepting a mismatch would return a frame with garbage in (some of) its fields.
+            ValueError: If *data* does not have exactly :attr:`nbytes` bytes.
         """
         if len(data) != self.nbytes:
             raise ValueError(
@@ -178,12 +163,8 @@ class FrameLayout(Generic[Frame]):
 
 @dataclass(frozen=True)
 class PublisherMetadata:
-    """Static information a publisher announces alongside its frames.
-
-    Besides the camera's resolution and fps, it describes the wire format of every key expression
-    the publisher writes to, so a receiver configured differently from its publisher fails with a
-    clear error up front instead of timing out or failing on every frame.
-    """
+    """What a publisher announces about itself: the camera's resolution and fps, and the wire format of every
+    key expression it publishes on, so that a receiver configured differently fails with a clear error."""
 
     resolution: tuple[int, int]
     fps: float
@@ -305,7 +286,7 @@ class ZedFrameBuffer(StereoRGBDFrameBuffer):
 class PointCloudFrameBuffer(BaseFrameBuffer):
     """A camera's point cloud, published next to its frames with the same ``frame_id``.
 
-    The buffers have one point slot per pixel, since cameras can return sparse point clouds.
+    It has one point slot per pixel, because point clouds can be sparse.
     """
 
     # Point cloud positions (N x 3); entries past num_valid_points are NaN

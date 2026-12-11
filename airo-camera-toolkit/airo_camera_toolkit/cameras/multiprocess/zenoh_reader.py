@@ -7,9 +7,7 @@ from typing import Callable, Generic, TypeVar
 import zenoh
 from loguru import logger
 
-# Default time to wait for the first message before giving up.  Waiting forever
-# turns a publisher that crashed, was never started, or that cannot be reached
-# (e.g. multicast scouting blocked in a container) into a silent hang.
+# Seconds to wait for a publisher by default, so that a publisher that never started is not a silent hang.
 DEFAULT_FIRST_MESSAGE_TIMEOUT = 30.0
 # Seconds between warnings while waiting for a first message.
 _WARN_EVERY = 10.0
@@ -21,30 +19,23 @@ T = TypeVar("T")
 
 
 class ZenohReader(Generic[T]):
-    """Subscribes to a Zenoh key expression and decodes the latest message.
+    """Subscribes to a Zenoh key expression and decodes its latest message.
 
-    The subscriber callback runs in a Zenoh-managed background thread and only
-    stores a reference to the latest payload, so it keeps up with the publisher
-    even when the consuming thread is busy: Zenoh queues samples without bound
-    for a callback that falls behind. The payload is copied out of Zenoh (which
-    cannot be avoided, since Zenoh payloads, shared memory ones included, do not expose the buffer
-    protocol) only when it is read, so frames that are never read are never copied.
-    A :class:`threading.Lock` guards the latest payload so the calling thread
-    can safely call :meth:`__call__` at any time.
-    The constructor blocks until the first message on *key_expr* arrives.
+    The subscriber callback only stores the latest payload. The payload is copied and decoded when
+    :meth:`read` is called, so messages that are never read are never copied. The constructor blocks
+    until the first message arrives.
 
-    Call :meth:`stop` (or close the session) when done. Zenoh runs the callback on a non-daemon
-    thread that Python joins *before* running ``atexit`` handlers, so a subscriber that is never
-    undeclared keeps the interpreter from exiting.
+    Call :meth:`stop` when done: a subscriber that stays declared keeps the interpreter from exiting.
 
     Args:
         session: An open :class:`zenoh.Session`.
         key_expr: Zenoh key expression to subscribe to.
         decode: Turns the bytes of a message into the value returned by :meth:`read`, e.g.
-            ``FrameLayout.deserialize``, or ``bytes`` to get the raw message.
-        timeout: Maximum seconds to wait for the first message.  ``None``
-            means wait indefinitely (use with care).  Defaults to
-            :data:`DEFAULT_FIRST_MESSAGE_TIMEOUT`.
+            ``FrameLayout.deserialize``, or ``bytes`` for the raw message.
+        timeout: Maximum seconds to wait for the first message. ``None`` waits indefinitely.
+
+    Raises:
+        TimeoutError: If no message arrives within *timeout*.
     """
 
     def __init__(
@@ -58,19 +49,16 @@ class ZenohReader(Generic[T]):
         self._key_expr = key_expr
         # Replaced by the first message, which the constructor waits for.
         self._latest_payload = zenoh.ZBytes(b"")
-        # (frame count, bytes) of the payload last copied out by read(), so reading
-        # the same message again does not copy it again.
+        # The message count and bytes of the payload last copied by read().
         self._read_cache: tuple[int, bytes] | None = None
         self._message_count: int = 0
         self._lock = threading.Lock()
-        # Notified by the callback whenever a message arrives.
         self._new_message = threading.Condition(self._lock)
 
         self._subscriber = session.declare_subscriber(key_expr, self._callback)
         try:
             self._wait_for_first_message(timeout)
         except BaseException:
-            # Also on e.g. KeyboardInterrupt: a subscriber left declared keeps the interpreter from exiting.
             self._subscriber.undeclare()
             raise
 
@@ -83,11 +71,7 @@ class ZenohReader(Generic[T]):
     # Internal helpers
 
     def _wait_for_first_message(self, timeout: float | None) -> None:
-        """Wait for the first message, logging a warning every ``_WARN_EVERY`` seconds.
-
-        Raises:
-            TimeoutError: If no message arrives within *timeout* (``None``: wait indefinitely).
-        """
+        """Wait for the first message, logging a warning every ``_WARN_EVERY`` seconds."""
         waited = 0.0
         while True:
             chunk = _WARN_EVERY if timeout is None else min(_WARN_EVERY, timeout - waited)
@@ -105,8 +89,7 @@ class ZenohReader(Generic[T]):
             )
 
     def _callback(self, sample: zenoh.Sample) -> None:
-        # Keep this callback trivial: any work here lets Zenoh's per-subscriber
-        # queue grow when frames arrive faster than the callback runs.
+        # Keep this trivial: Zenoh queues the samples of a callback that falls behind.
         with self._new_message:
             self._latest_payload = sample.payload
             self._message_count += 1
@@ -129,18 +112,10 @@ class ZenohReader(Generic[T]):
             return self._new_message.wait_for(lambda: self._message_count > after, timeout)
 
     def read(self) -> tuple[T, int]:
-        """Return the latest message, decoded, together with its message count.
-
-        The count is sampled under the same lock as the payload, so it can be passed to
-        :meth:`wait_for_message` to wait for a genuinely newer message.
-
-        Returns:
-            A ``(value, message_count)`` tuple.
-        """
+        """The latest message, decoded, and its message count, which :meth:`wait_for_message` accepts."""
         with self._lock:
             payload = self._latest_payload
             count = self._message_count
-        # Copy and deserialize outside the lock so the Zenoh callback is never blocked here.
         cache = self._read_cache
         if cache is not None and cache[0] == count:
             data = cache[1]

@@ -15,19 +15,14 @@ _LOCALHOST = "127.0.0.1"
 class ZenohOptions:
     """How the multiprocess publishers and receivers connect to each other.
 
-    Pass the same options to a publisher and to its receivers.
-
-    By default, sessions are confined to the local host, and frames are copied. You can opt in to
-    cross-host communication through a Zenoh router with ``router_endpoint``, and to the shared
-    memory transport, which reduces latency further on the local host, with ``shm``. Shared memory
-    is not available across hosts.
+    Pass the same options to a publisher and to its receivers. By default, sessions stay on the local
+    host and frames are copied.
 
     Attributes:
-        shm: Whether to enable the Zenoh shared memory transport. Publishers then allocate their
-            frames from a pool of locked memory, which needs a large enough ``ulimit -l``; see the
-            multiprocess README.
-        router_endpoint: Zenoh endpoint of a router to connect to, e.g. ``"tcp/192.168.0.10:7447"``.
-            When ``None``, the session is restricted to the local host.
+        shm: Whether to use the Zenoh shared memory transport on the local host. It needs a large
+            enough ``ulimit -l``, see the multiprocess README.
+        router_endpoint: Endpoint of a Zenoh router to connect through, e.g. ``"tcp/192.168.0.10:7447"``,
+            for communication across hosts.
     """
 
     shm: bool = False
@@ -49,8 +44,8 @@ class ZenohOptions:
         return conf
 
 
-# Zenoh advises one session per process, so the publishers and receivers of a process share one for each
-# set of options. The process id is part of the key because a forked child must not reuse its parent's session.
+# The publishers and receivers of a process share one session for each set of options, as Zenoh advises.
+# The process id is part of the key because a forked child must not reuse the session of its parent.
 _sessions: dict[tuple[int, ZenohOptions], tuple[zenoh.Session, int]] = {}
 _sessions_lock = threading.Lock()
 

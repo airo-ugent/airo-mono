@@ -15,21 +15,16 @@ from loguru import logger
 
 
 class BaseCameraReceiver(RGBCamera, ABC):
-    """Base class for camera receivers that read frame data published over Zenoh.
+    """Base class for camera receivers that read the frames of a publisher over Zenoh.
 
-    You must call :meth:`stop` when you are done with a receiver (or use it as a context manager):
-    the subscriber threads of Zenoh are not daemon threads, so a receiver that is never stopped keeps
-    the Python interpreter from exiting. The receivers of a process share one Zenoh session, which
-    closes with the last receiver.
+    Call :meth:`stop` when you are done, or use the receiver as a context manager. Otherwise the
+    subscriber threads of Zenoh keep the interpreter from exiting.
 
-    The arrays returned by the ``retrieve_*`` methods are read-only views into
-    the last received frame, so they are not copied out of the payload.  Call
-    ``.copy()`` on one if you need to modify it in place.  Views from a previous
-    ``grab_images()`` stay valid, since each frame keeps its own payload alive.
+    The arrays returned by the ``retrieve_*`` methods are read-only views into the received frame.
+    Call ``.copy()`` on one to modify it.
 
-    Subclasses should set ``_frame_type`` to the frame buffer their publisher publishes. Data the
-    publisher publishes on its own key expression, such as a point cloud, is received by the
-    :class:`ReceiverSideStream` instances passed as ``side_streams``.
+    Subclasses set ``_frame_type`` to the frame buffer of their publisher. Data on its own key
+    expression, such as a point cloud, is received with ``side_streams``.
     """
 
     _frame_type: ClassVar[type[RGBFrameBuffer]]
@@ -42,20 +37,16 @@ class BaseCameraReceiver(RGBCamera, ABC):
         side_streams: Sequence[ReceiverSideStream[Any]] = (),
         zenoh_options: ZenohOptions = ZenohOptions(),
     ) -> None:
-        """Initialize the camera receiver.
+        """Connect to the publisher and grab the first frame.
 
         Args:
-            namespace: Name of the camera (the ``namespace`` of the publisher)
-            block_until_new_frame: Whether to block until a new frame is available
-            timeout: Maximum seconds to wait for the publisher to send its first
-                message, for each of the key expressions this receiver subscribes
-                to, and for a new frame in :meth:`grab_images` when
-                *block_until_new_frame* is set.  ``None`` waits indefinitely, so
-                ``grab_images()`` then blocks forever if the publisher stops.
-            side_streams: Data the publisher publishes on its own key expression, to receive next to the frames.
-                At most one of them may match its messages to the frames, as the point cloud does.
-            zenoh_options: How to connect to the publisher, which must use the same options. With
-                ``shm`` disabled here, frames the publisher sends through shared memory are copied.
+            namespace: Name of the camera, as given to its publisher.
+            block_until_new_frame: Whether :meth:`grab_images` waits for a new frame.
+            timeout: Maximum seconds to wait for the publisher to start, and for a new frame in
+                :meth:`grab_images`. ``None`` waits indefinitely.
+            side_streams: Streams the publisher publishes next to the frames. At most one may match
+                its messages to the frames by id.
+            zenoh_options: How to connect to the publisher. Use the same options as the publisher.
 
         Raises:
             TimeoutError: If the publisher does not publish within *timeout*.
@@ -71,24 +62,16 @@ class BaseCameraReceiver(RGBCamera, ABC):
         self._side_streams = list(side_streams)
         self._zenoh_options = zenoh_options
         self._reader: ZenohReader[Any] | None = None
-        # Every reader declared with _declare_reader(), undeclared by stop().
         self._readers: list[ZenohReader[Any]] = []
         self._side_readers: list[tuple[ReceiverSideStream[Any], ZenohReader[Any]]] = []
-        # The frame and side stream messages read by the last grab_images(); the constructor grabs the first.
         self._last_frame: Any = None
         self._side_messages: dict[ReceiverSideStream[Any], Any] = {}
-        # Open while connected; None once stopped.
         self._session: zenoh.Session | None = None
 
         self._connect()
 
     def _connect(self) -> None:
-        """Open a Zenoh session, read the static camera information and subscribe.
-
-        Raises:
-            TimeoutError: If the publisher does not publish within the
-                receiver's timeout.
-        """
+        """Read the camera information of the publisher, subscribe, and grab the first frame."""
         self._session = acquire_session(self._zenoh_options)
 
         try:
@@ -103,17 +86,12 @@ class BaseCameraReceiver(RGBCamera, ABC):
             raise
 
     def reconnect(self) -> None:
-        """Re-establish the connection to the publisher.
+        """Stop the receiver and connect it again, for example after the publisher restarted.
 
-        Stops the receiver, connects it again and reads the publisher's
-        resolution and fps again.
-
-        Arrays retrieved before this call keep pointing at their own payload and
-        stay valid.
+        Arrays retrieved before this call stay valid.
 
         Raises:
-            TimeoutError: If the publisher does not publish within the
-                receiver's timeout.
+            TimeoutError: If the publisher does not publish within the receiver's timeout.
         """
         self.stop()
         self._connect()
@@ -129,13 +107,10 @@ class BaseCameraReceiver(RGBCamera, ABC):
             self._side_readers.append((stream, self._declare_reader(key_expr, stream.layout(resolution))))
 
     def _declare_reader(self, key_expr: str, layout: FrameLayout[Frame]) -> ZenohReader[Frame]:
-        """Subscribe to *key_expr*, after checking that the publisher writes frames with *layout* to it.
-
-        The reader is undeclared by :meth:`stop`.
+        """Subscribe to *key_expr*, if the publisher writes frames with *layout* to it.
 
         Raises:
-            ValueError: If the publisher does not publish on *key_expr*, or with a different layout,
-                which means this receiver was configured differently from the publisher.
+            ValueError: If the publisher does not publish on *key_expr*, or with a different layout.
         """
         self._metadata.check_stream(key_expr, layout)
         reader = ZenohReader(self._open_session, key_expr, layout.deserialize, timeout=self._timeout)
@@ -169,16 +144,12 @@ class BaseCameraReceiver(RGBCamera, ABC):
         return self._last_frame.frame_id.item()
 
     def grab_images(self) -> None:
-        """Read the latest frame published by the publisher.
-
-        When ``block_until_new_frame`` is set, this blocks until a message newer
-        than the one currently held is available.
+        """Read the latest frame of the publisher, and wait for a new one if ``block_until_new_frame`` is set.
 
         Raises:
-            RuntimeError: If the receiver has been stopped.
-            TimeoutError: If no newer frame arrives within the receiver's
-                timeout. This implies a stopped or restarted publisher; you
-                can call :meth:`reconnect` to re-establish the connection.
+            RuntimeError: If the receiver is stopped.
+            TimeoutError: If no new frame arrives within the timeout. The publisher probably stopped
+                or restarted: call :meth:`reconnect`.
         """
         reader = self._reader
         if reader is None:
@@ -209,11 +180,9 @@ class BaseCameraReceiver(RGBCamera, ABC):
             )
 
     def stop(self) -> None:
-        """Undeclare the readers and give back the Zenoh session.
+        """Unsubscribe and give back the Zenoh session. Safe to call more than once.
 
-        Call this when you are done with the receiver, or use the receiver as a context manager.
-        Safe to call more than once. After stopping, :meth:`grab_images` raises until
-        :meth:`reconnect` is called.
+        :meth:`grab_images` raises until :meth:`reconnect` is called.
         """
         if self._session is None:
             return

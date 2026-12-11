@@ -22,16 +22,9 @@ _DROP_WARNING_INTERVAL = 5.0
 
 
 def _pool_size(frame_size: int, max_pool_bytes: int = _MAX_POOL_BYTES) -> int:
-    """Return the SHM pool size in bytes for a writer publishing *frame_size* frames.
+    """The SHM pool size in bytes for frames of *frame_size* bytes.
 
-    Args:
-        frame_size: Size of a single serialized frame in bytes.
-        max_pool_bytes: Soft upper bound on the frames kept resident in the pool.
-
-    Returns:
-        The pool size to request from the SHM provider: room for the derived
-        number of in-flight frames plus one frame of allocator overhead, and at
-        least :data:`_MIN_POOL_BYTES`.
+    The pool holds as many frames as fit in *max_pool_bytes*, within fixed limits, plus one frame for the allocator.
     """
     pool_frames = min(max(max_pool_bytes // frame_size, _MIN_POOL_FRAMES), _MAX_POOL_FRAMES)
     return max((pool_frames + 1) * frame_size, _MIN_POOL_BYTES)
@@ -40,30 +33,23 @@ def _pool_size(frame_size: int, max_pool_bytes: int = _MAX_POOL_BYTES) -> int:
 class ZenohWriter(Generic[Frame]):
     """Publishes frame buffer dataclass instances over a Zenoh key expression.
 
-    Each frame is serialized field by field into a buffer that is reused across frames (Zenoh
-    copies it when publishing), or, with ``shm``, into a buffer allocated from a
-    :class:`zenoh.shm.ShmProvider` pool, which Zenoh passes to subscribers on the same host by
-    reference rather than over a socket. The Python bindings expose neither a pool buffer nor a
-    received one through the buffer protocol, so each field is copied once more into the buffer
-    when writing, and a :class:`ZenohReader` copies the frame out when reading.
+    Each frame is serialized field by field into a buffer, which is a reusable one, or, with ``shm``,
+    one from a :class:`zenoh.shm.ShmProvider` pool that Zenoh hands to local subscribers by reference.
 
-    Frames are published with ``CongestionControl.DROP``, so a slow consumer never blocks the
-    publisher. With ``shm``, a frame is dropped, and a warning is logged, when all the buffers
-    of the pool are still in flight. Without ``shm``, frames the network stack cannot take are
-    dropped silently; receivers notice a publisher that dropped all of them through their timeout.
+    Frames are published with ``CongestionControl.DROP``: a slow subscriber never blocks the publisher.
+    With ``shm``, a frame is dropped, and a warning is logged, when every buffer of the pool is in use.
 
-    A writer is not thread-safe: call it from one thread.
+    A writer is not thread-safe.
 
     Args:
         session: An open :class:`zenoh.Session`.
-        key_expr: Zenoh key expression (topic name) to publish on.
-        layout: The frame layout (e.g. from ``RGBFrameBuffer.layout()``) that
-            defines the wire format and the SHM pool allocation size.
-        shm: Whether to use the SHM provider. Disabled by default, like ``ZenohOptions.shm``.
+        key_expr: Zenoh key expression to publish on.
+        layout: The wire format of the frames, which also sizes the SHM pool.
+        shm: Whether to use the SHM provider, like ``ZenohOptions.shm``.
 
     Raises:
-        RuntimeError: If ``shm`` is ``True`` and the SHM pool could not be
-            allocated, most commonly because ``ulimit -l`` is too small.
+        RuntimeError: If ``shm`` is ``True`` and the SHM pool could not be allocated, most
+            commonly because ``ulimit -l`` is too small.
     """
 
     def __init__(self, session: zenoh.Session, key_expr: str, layout: FrameLayout[Frame], shm: bool = False) -> None:
@@ -94,14 +80,8 @@ class ZenohWriter(Generic[Frame]):
 
     @staticmethod
     def _create_shm_provider(key_expr: str, pool_bytes: int) -> Any:
-        """Create the SHM provider, turning a locked-memory failure into an actionable error.
-
-        Zenoh's SHM provider ``mlock()``s its whole pool up front, which fails with an
-        opaque ``OS error 12`` (``ENOMEM``) when the process's ``RLIMIT_MEMLOCK``
-        (``ulimit -l``) is smaller than the pool -- a common situation, since that limit
-        defaults to as little as 8 MB on many systems while even a single FullHD RGB
-        frame pool needs tens of MB. This is unrelated to ``/dev/shm`` capacity.
-        """
+        """Create the SHM provider. Zenoh locks the whole pool in memory, which fails with the opaque
+        ``OS error 12`` when it exceeds ``ulimit -l``; this raises an explanation instead."""
         try:
             return zenoh.shm.ShmProvider.default_backend(pool_bytes)
         except zenoh.ZError as e:
@@ -114,17 +94,11 @@ class ZenohWriter(Generic[Frame]):
             ) from e
 
     def __call__(self, msg: Frame) -> None:
-        """Serialize *msg* into a buffer and publish it.
-
-        Args:
-            msg: A frame buffer dataclass instance (of the layout's frame type).
+        """Serialize *msg* and publish it.
 
         Raises:
-            TypeError: If *msg* is not of the layout's frame type or has a
-                non-array field.
+            TypeError: If *msg* is not of the layout's frame type or has a non-array field.
             ValueError: If a field's dtype or shape differs from the layout.
-                The wire format is a bare byte concatenation, so publishing
-                such a frame would silently corrupt it for every receiver.
         """
         self._layout.validate(msg)
 
