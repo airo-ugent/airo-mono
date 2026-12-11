@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import multiprocessing
+import queue
 import time
 
 import numpy as np
@@ -131,6 +132,31 @@ def _receiver_worker(
     result_queue.put((latencies_ms, elapsed))
 
 
+def _wait_for_result(
+    result_queue: multiprocessing.Queue, publisher: multiprocessing.Process, receiver_proc: multiprocessing.Process
+) -> tuple[list[float], float]:
+    """Wait for the receiver's result, and fail as soon as the publisher or the receiver has died.
+
+    Raises:
+        RuntimeError: If a process ended without a result, for example because the publisher could not start.
+    """
+    # Drain the queue BEFORE joining the receiver: it cannot exit until its queue feeder thread has
+    # flushed the (potentially multi-hundred-kB) result through the pipe, so joining first would deadlock.
+    while True:
+        try:
+            return result_queue.get(timeout=0.5)
+        except queue.Empty:
+            pass
+        for name, process in (("publisher", publisher), ("receiver", receiver_proc)):
+            if not process.is_alive():
+                try:  # The result may have arrived between the get() and the check.
+                    return result_queue.get(timeout=0.5)
+                except queue.Empty:
+                    raise RuntimeError(
+                        f"The {name} process ended with exit code {process.exitcode} before the benchmark finished."
+                    ) from None
+
+
 def run_benchmark(duration: float, namespace: str, fps: float, shm: bool) -> None:
     zenoh_options = ZenohOptions(shm=shm)
     multiprocessing.set_start_method("spawn", force=True)
@@ -164,14 +190,15 @@ def run_benchmark(duration: float, namespace: str, fps: float, shm: bool) -> Non
     print("Waiting for receiver to connect...")
     receiver_proc.start()
 
-    # Drain the queue BEFORE joining: the child cannot exit until its queue
-    # feeder thread has flushed the (potentially multi-hundred-kB) result
-    # through the pipe, so joining first would deadlock on long runs.
-    latencies_ms, elapsed = result_queue.get()
-    receiver_proc.join(timeout=10)
-
-    publisher.stop()
-    publisher.join(timeout=5)
+    try:
+        latencies_ms, elapsed = _wait_for_result(result_queue, publisher, receiver_proc)
+        receiver_proc.join(timeout=10)
+    finally:
+        publisher.stop()
+        publisher.join(timeout=5)
+        for process in (publisher, receiver_proc):
+            if process.is_alive():
+                process.terminate()
 
     # ---------------------------------------------------------------------------
     # Statistics
