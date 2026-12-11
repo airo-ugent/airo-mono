@@ -7,6 +7,10 @@ This project uses a [CalVer](https://calver.org/) versioning scheme with monthly
 
 ## Unreleased
 
+## 2026.12.1
+
+Released: 2026-12-11
+
 ### Breaking changes
 - `airo-camera-toolkit`: the `shared_memory_namespace` argument of the `multiprocess` publishers, receivers, recorder and loggers is renamed to `namespace`, and their key expressions now live below it (`<namespace>/frame`, `<namespace>/metadata`, `<namespace>/pointcloud`, ...), so that `<namespace>/**` selects one camera.
 - `airo-camera-toolkit`: the `multiprocess` module now uses [Eclipse Zenoh](https://zenoh.io/) instead of `airo-ipc`/CycloneDDS. `eclipse-zenoh>=1.7.0` is installed as a dependency, `airo-ipc` is no longer required, and the wire format changed, so publishers and receivers must both be updated.
