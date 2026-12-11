@@ -29,10 +29,11 @@ class BaseCameraPublisher(multiprocessing.context.Process, ABC):
     """Base class for camera publishers that publish frame data over Zenoh.
 
     The publisher runs in its own process. Frames are published with a ``ZenohWriter``, using
-    shared memory transport if enabled in the ``zenoh_options``. The camera's resolution, fps and
-    wire formats are answered to queries on ``<namespace>/metadata``, so receivers can start at any time.
-    Use the ``spawn`` start method (``multiprocessing.set_start_method("spawn")``) when the parent process
-    already uses Zenoh, CUDA or a ZED camera: none of them survives a ``fork``.
+    shared memory transport if enabled in the ``zenoh_options`` argument of the constructor.
+
+    Subscribers can obtain the camera's resolution, fps, and wire formats by querying ``<namespace>/metadata``.
+
+    Processes should be started using ``multiprocessing.set_start_method("spawn")``.
 
     Subclasses should set ``_frame_type`` to the frame buffer they publish, and implement
     ``_capture_fields()``, which retrieves the data of a single frame as the keyword arguments of
@@ -40,7 +41,8 @@ class BaseCameraPublisher(multiprocessing.context.Process, ABC):
     those of ``super()._capture_fields()``.
 
     Data that goes on its own key expression, such as a point cloud, is published by the
-    :class:`PublisherSideStream` instances passed as ``side_streams``.
+    :class:`PublisherSideStream` instances passed as ``side_streams``. This allows you to skip
+    publishing/subscribing to expensive streams.
     """
 
     _frame_type: ClassVar[type[RGBFrameBuffer]]
