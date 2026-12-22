@@ -128,7 +128,7 @@ class Robotiq2F85Realman(ParallelPositionGripper):
     def gripper_is_active(self) -> bool:
         return (self._read_status_byte() & 0x30) == 0x30  # gSTA == 3: activation completed
 
-    def close(self) -> None:
+    def disconnect(self) -> None:
         """Release the tool RS-485 port from Modbus mode."""
         self._raise_for_error(self._robot_api.rm_close_modbus_mode(_TOOL_RS485_PORT), "rm_close_modbus_mode")
 
